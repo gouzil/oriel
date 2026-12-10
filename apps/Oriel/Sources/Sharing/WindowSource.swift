@@ -30,7 +30,9 @@ struct MacWindows: WindowSource {
       guard window.windowLayer == 0, window.isOnScreen, !window.frame.isEmpty,
         let owner = window.owningApplication, owner.processID != getpid(),
         let app = NSRunningApplication(processIdentifier: owner.processID),
-        app.activationPolicy == .regular, !app.isHidden, let launched = app.launchDate
+        app.activationPolicy == .regular, let launched = app.launchDate,
+        WindowPrivacy.allows(
+          application: owner.applicationName, bundleID: owner.bundleIdentifier, hidden: app.isHidden)
       else { return nil }
       // Keep the same live window across Oriel restarts without granting
       // by title, app name, PID alone, or a window number from a previous boot.
@@ -38,7 +40,10 @@ struct MacWindows: WindowSource {
         "\(bootSession)/\(owner.processID)/\(launched.timeIntervalSince1970.bitPattern)/\(window.windowID)"
       let title = [owner.applicationName, window.title ?? ""].filter { !$0.isEmpty }.joined(
         separator: " · ")
-      return (WindowEntry(id: id, title: String(title.prefix(256))), window)
+      return (
+        WindowEntry(
+          id: id, title: String(title.prefix(256)), applicationName: owner.applicationName,
+          bundleID: owner.bundleIdentifier), window)
     }.sorted { ($0.0.title, $0.0.id) < ($1.0.title, $1.0.id) }
   }
 

@@ -92,10 +92,10 @@ struct DevicesView: View {
   @ViewBuilder private func viewer(_ access: AccessSnapshot) -> some View {
     if !access.permissions.recording {
       Text("请源机开启屏幕录制")
-    } else if access.windows.isEmpty {
+    } else if access.viewableWindows.isEmpty {
       Text("等待源机允许查看窗口").foregroundStyle(.secondary)
     }
-    ForEach(access.windows) { item in
+    ForEach(access.viewableWindows) { item in
       VStack(alignment: .leading, spacing: 8) {
         Text(item.window.title)
         HStack {
