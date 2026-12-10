@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oriel Fixed A</title>
+<style>
+  :root { color-scheme: light; font: 20px system-ui; color: #102936; background: #d5eaed; }
+  body { margin: 0; }
+  header { position: sticky; top: 0; padding: 16px 24px; background: #17384a; color: white; }
+  h1 { font-size: 1.3em; margin: 0 0 .3em; }
+  output { font: 18px ui-monospace, monospace; }
+  main { padding: 0 24px; line-height: 2; }
+  .b { background: #f2dec2; }
+  .b header { background: #65411f; }
+</style>
+<header><h1></h1><output></output></header>
+<main></main>
+<script>
+  const options = new URLSearchParams(location.hash.slice(1));
+  const role = options.get('window') === 'B' ? 'B' : 'A';
+  const still = options.has('static') || role === 'B';
+  const instance = crypto.randomUUID();
+  document.title = 'Oriel Fixed ' + role;
+  document.body.classList.toggle('b', role === 'B');
+  document.querySelector('h1').textContent = 'Safari ' + role + ' · ' + instance.slice(0, 8);
+  const main = document.querySelector('main');
+  for (let i = 1; i <= 80; i++) {
+    const p = document.createElement('p');
+    p.textContent = role + ' · ' + i + ' · oriel';
+    main.append(p);
+  }
+  let frame = 0, clicks = 0, scrolls = 0, finds = 0;
+  function paint() {
+    document.querySelector('output').textContent =
+      'frame ' + frame + ' · clicks ' + clicks + ' · scrolls ' + scrolls +
+      ' · page ⌘F ' + finds + ' · y ' + Math.round(scrollY);
+  }
+  function tick() { frame++; paint(); requestAnimationFrame(tick); }
+  addEventListener('click', () => { clicks++; paint(); });
+  addEventListener('scroll', () => { scrolls++; paint(); });
+  addEventListener('keydown', e => {
+    if (e.metaKey && e.key.toLowerCase() === 'f') { finds++; paint(); }
+  });
+  paint();
+  if (!still) requestAnimationFrame(tick);
+</script>
+</html>
