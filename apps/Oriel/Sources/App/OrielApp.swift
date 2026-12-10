@@ -38,6 +38,7 @@ final class AppState: ObservableObject {
 @main
 struct OrielApp: App {
   @StateObject private var state = AppState()
+  @PickerState private var pickerHistory = PickerHistory()
   @Environment(\.openWindow) private var openWindow
 
   var body: some Scene {
@@ -61,12 +62,24 @@ struct OrielApp: App {
       "Oriel",
       systemImage: state.requestingMac == nil ? "macwindow.on.rectangle" : "person.badge.clock"
     ) {
-      Button(state.requestingMac.map { "审批 \($0)…" } ?? "局域网设备…") {
-        openWindow(id: "devices")
-        NSApplication.shared.activate(ignoringOtherApps: true)
-      }
-      Divider()
-      Button("退出 Oriel") { NSApplication.shared.terminate(nil) }
-    }
+      VStack(spacing: 0) {
+        if let model = state.model {
+          LiveWindowPicker(model: model, history: $pickerHistory)
+        } else if let error = state.error {
+          Text(error).padding()
+        } else {
+          ProgressView("正在启动 Oriel").padding()
+        }
+        Divider()
+        HStack {
+          Button(state.requestingMac.map { "审批 \($0)…" } ?? "局域网设备…") {
+            openWindow(id: "devices")
+            NSApplication.shared.activate(ignoringOtherApps: true)
+          }
+          Spacer()
+          Button("退出 Oriel") { NSApplication.shared.terminate(nil) }
+        }.controlSize(.small).padding(10)
+      }.frame(width: 390, height: 475).task { await state.start() }
+    }.menuBarExtraStyle(.window)
   }
 }

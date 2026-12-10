@@ -62,6 +62,20 @@ struct Permissions: Codable, Equatable {
 struct WindowEntry: Identifiable, Codable, Equatable {
   let id: String
   let title: String
+  // Older peers send only the combined display title.
+  var applicationName: String? = nil
+  var bundleID: String? = nil
+
+  var application: String {
+    if let applicationName, !applicationName.isEmpty { return applicationName }
+    return title.components(separatedBy: " · ").first.flatMap { $0.isEmpty ? nil : $0 } ?? "未知应用"
+  }
+
+  var windowTitle: String {
+    let prefix = application + " · "
+    if title.hasPrefix(prefix) { return String(title.dropFirst(prefix.count)) }
+    return title == application || title.isEmpty ? "无标题窗口" : title
+  }
 }
 
 struct SharedWindow: Identifiable, Codable, Equatable {
@@ -75,6 +89,14 @@ struct AccessSnapshot: Codable, Equatable {
   let permissions: Permissions
   let windows: [SharedWindow]
   var revision: UInt64
+
+  // Older sources can include password managers in their granted-window list.
+  var viewableWindows: [SharedWindow] {
+    guard permissions.recording else { return [] }
+    return windows.filter {
+      WindowPrivacy.allows(application: $0.window.application, bundleID: $0.window.bundleID, hidden: false)
+    }
+  }
 }
 
 struct WindowRequest: Codable {

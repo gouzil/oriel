@@ -28,7 +28,8 @@ compiler=(xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-a
     "$core/target/$profile/liboriel_core.a" -framework Security -framework SystemConfiguration
     -Xlinker -dead_strip)
 if [[ $profile == release ]]; then compiler+=(-O); fi
-"${compiler[@]}" "${common[@]}" "$src/App/OrielApp.swift" "$src/App/DevicesView.swift" -o "$app/MacOS/Oriel"
+"${compiler[@]}" "${common[@]}" "$src"/Picker/*.swift "$src/App/LiveWindowPicker.swift" \
+    "$src/App/OrielApp.swift" "$src/App/DevicesView.swift" -o "$app/MacOS/Oriel"
 cp apps/Oriel/Info.plist "$app/Info.plist"
 codesign --force --sign "${CODE_SIGN_IDENTITY:--}" "$root/build/Oriel.app"
 echo "Built build/Oriel.app"

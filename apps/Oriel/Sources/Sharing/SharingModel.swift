@@ -250,8 +250,8 @@ final class SharingModel: ObservableObject {
       let item = try decoder.decode(WindowPreview.self, from: body)
       if requestedPreview?.id == item.request.id,
         requestedPreview?.revision == item.request.revision,
-        access?.revision == item.request.revision, access?.permissions.recording == true,
-        access?.windows.contains(where: { $0.id == item.request.id }) == true
+        access?.revision == item.request.revision,
+        access?.viewableWindows.contains(where: { $0.id == item.request.id }) == true
       {
         preview = item.image.isEmpty ? nil : item
         if item.image.isEmpty { notice = "此窗口暂时无法生成预览" }
@@ -347,7 +347,7 @@ final class SharingModel: ObservableObject {
   }
 
   func request(_ kind: MessageKind, window: String) {
-    guard phase == .viewing, let access, access.windows.contains(where: { $0.id == window }) else {
+    guard phase == .viewing, let access, access.viewableWindows.contains(where: { $0.id == window }) else {
       return
     }
     let request = WindowRequest(id: window, revision: access.revision)
