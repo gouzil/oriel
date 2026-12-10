@@ -1,0 +1,3 @@
+/build/
+/crates/oriel-core/target/
+.DS_Store

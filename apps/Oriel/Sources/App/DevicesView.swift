@@ -1,0 +1,189 @@
+import ApplicationServices
+import SwiftUI
+
+struct DevicesView: View {
+  @ObservedObject var model: SharingModel
+  @ObservedObject var discovery: Discovery
+
+  var body: some View {
+    Form {
+      if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.secondary) }
+      if model.store.needsSave {
+        Button("重试保存撤权") { model.retrySavingRestrictions() }
+      }
+      if model.phase == .idle {
+        Section("附近的 Mac") {
+          if let problem = discovery.problem { Text(problem) }
+          if discovery.machines.isEmpty { Text("正在查找局域网中的 Oriel…").foregroundStyle(.secondary) }
+          ForEach(discovery.machines) { mac in
+            let known = model.peers[mac.id]?.canConnectToSource == true
+            HStack {
+              Text(mac.name)
+              Spacer()
+              Text(known ? "已配对" : "待审批").foregroundStyle(.secondary)
+              Button(known ? "连接" : "请求配对") { model.connect(mac) }
+            }
+          }
+        }
+      } else {
+        Section(model.peerName.isEmpty ? "连接中" : model.peerName) { session }
+      }
+      if !model.peers.isEmpty {
+        Section("已信任设备") {
+          ForEach(model.peers.keys.sorted(), id: \.self) { pin in
+            HStack {
+              VStack(alignment: .leading) {
+                Text(model.peers[pin]?.name ?? "")
+                Text(String(pin.prefix(16))).font(.caption.monospaced()).foregroundStyle(.secondary)
+              }
+              Spacer()
+              Button("撤销信任", role: .destructive) { model.revoke(pin) }
+            }
+          }
+        }
+      }
+    }
+    .formStyle(.grouped)
+  }
+
+  @ViewBuilder private var session: some View {
+    switch model.phase {
+    case .idle: EmptyView()
+    case .connecting, .hello:
+      HStack {
+        ProgressView().controlSize(.small)
+        Text("正在建立加密连接")
+        Spacer()
+        Button("取消") { model.end(.cancelled) }
+      }
+    case .comparing, .matched, .canApprove, .offered, .committing:
+      Text("请当面核对两台 Mac 上的配对码")
+      Text(model.code).font(.system(size: 27, weight: .medium, design: .monospaced)).textSelection(
+        .enabled)
+      if model.side == .source {
+        if model.phase == .comparing { Text("等待接收机核对").foregroundStyle(.secondary) }
+        HStack {
+          Button("批准接收设备") { model.approve() }.disabled(model.phase != .canApprove)
+          Button("拒绝") { model.end(.rejected) }.disabled(model.phase == .offered)
+        }
+      } else {
+        if model.phase == .matched { Text("等待源机批准").foregroundStyle(.secondary) }
+        HStack {
+          Button("配对码一致") { model.confirmCode() }.disabled(model.phase != .comparing)
+          Button("取消配对") { model.end(.cancelled) }.disabled(model.phase == .committing)
+        }
+      }
+      Button("配对码不一致") { model.end(.mismatch) }
+        .disabled(model.phase == .offered || model.phase == .committing)
+    case .paired, .closing: ProgressView().controlSize(.small)
+    case .hosting, .viewing:
+      LabeledContent("加密直连") {
+        Text(model.endpoints).font(.caption.monospaced()).textSelection(.enabled)
+      }
+      if let host = model.host {
+        SourceView(host: host)
+      } else if let access = model.access {
+        viewer(access)
+      }
+      Button("结束连接") { model.end(.stopped) }
+    }
+  }
+
+  @ViewBuilder private func viewer(_ access: AccessSnapshot) -> some View {
+    if !access.permissions.recording {
+      Text("请源机开启屏幕录制")
+    } else if access.windows.isEmpty {
+      Text("等待源机允许查看窗口").foregroundStyle(.secondary)
+    }
+    ForEach(access.windows) { item in
+      VStack(alignment: .leading, spacing: 8) {
+        Text(item.window.title)
+        HStack {
+          Text(item.control ? "已授权控制" : "只读").foregroundStyle(.secondary)
+          Spacer()
+          if model.features.contains(.jpegPreview) {
+            Button("查看预览") { model.request(.previewRequest, window: item.id) }
+          }
+          if !item.control && model.features.contains(.controlRequests) {
+            Button(item.controlRequested ? "已请求控制" : "请求控制") {
+              model.request(.controlRequest, window: item.id)
+            }.disabled(item.controlRequested)
+          }
+        }
+        if model.preview?.request.id == item.id, let data = model.preview?.image,
+          let image = NSImage(data: data)
+        {
+          Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: 180)
+            .accessibilityLabel("窗口预览")
+        }
+      }
+    }
+  }
+}
+
+private struct SourceView: View {
+  @ObservedObject var host: SourceSession
+
+  var body: some View {
+    if let access = host.access {
+      if !access.permissions.recording {
+        Text("允许屏幕录制后可选择要共享的窗口")
+        Button("打开屏幕录制设置") {
+          _ = CGRequestScreenCaptureAccess()
+          openPrivacy("ScreenCapture")
+        }
+      } else {
+        if let error = host.inventoryError {
+          Text(error)
+        } else if host.windows.isEmpty {
+          Text("当前没有可共享的窗口").foregroundStyle(.secondary)
+        } else {
+          Text("允许此设备查看的窗口").font(.headline)
+        }
+        ForEach(host.windows) { window in
+          let shared = access.windows.first { $0.id == window.id }
+          VStack(alignment: .leading, spacing: 6) {
+            Toggle(
+              window.title,
+              isOn: Binding(
+                get: { shared != nil }, set: { host.allowViewing(window.id, allow: $0) })
+            )
+            .toggleStyle(.switch)
+            .accessibilityLabel("允许查看 \(window.title)")
+            if let shared {
+              HStack {
+                Text(shared.control ? "已授权控制" : "只读").foregroundStyle(.secondary)
+                Spacer()
+                if shared.control {
+                  Button("撤回控制") { host.allowControl(window.id, allow: false) }
+                } else if shared.controlRequested {
+                  if !access.permissions.accessibility {
+                    Button("打开辅助功能设置") {
+                      let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                      _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+                      openPrivacy("Accessibility")
+                    }
+                  }
+                  Button("允许控制") { host.allowControl(window.id, allow: true) }
+                    .disabled(!access.permissions.accessibility)
+                  Button("拒绝控制") { host.allowControl(window.id, allow: false) }
+                }
+              }
+            }
+          }
+        }
+      }
+      if host.hasViewingGrants {
+        Button("停止所有窗口的观看", role: .destructive) { host.stopAllViewing() }
+      }
+    }
+  }
+
+  private func openPrivacy(_ pane: String) {
+    if let url = URL(
+      string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)")
+    {
+      NSWorkspace.shared.open(url)
+    }
+  }
+}

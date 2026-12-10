@@ -1,0 +1,72 @@
+import Combine
+import SwiftUI
+
+@MainActor
+final class AppState: ObservableObject {
+  @Published private(set) var model: SharingModel?
+  @Published private(set) var error: String?
+  @Published private(set) var requestingMac: String?
+  let discovery = Discovery()
+  private var starting = false
+  private var phaseChanges: AnyCancellable?
+
+  func start() async {
+    guard !starting, model == nil else { return }
+    starting = true
+    defer { starting = false }
+    do {
+      let store = try DeviceStore.keychain()
+      let model = SharingModel(
+        name: Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
+        store: store, windows: MacWindows())
+      try await model.start()
+      guard let port = model.transport?.port else { throw SharingError.unreachable }
+      discovery.start(name: model.name, port: port, certificate: store.saved.identity.certificate)
+      self.model = model
+      phaseChanges = model.$phase.sink { [weak self, weak model] phase in
+        let pending = model?.side == .source && (phase == .comparing || phase == .canApprove)
+        self?.requestingMac = pending ? model?.peerName : nil
+        if pending && phase == .comparing {
+          NSApplication.shared.requestUserAttention(.informationalRequest)
+        }
+      }
+      error = nil
+    } catch { self.error = error.localizedDescription }
+  }
+}
+
+@main
+struct OrielApp: App {
+  @StateObject private var state = AppState()
+  @Environment(\.openWindow) private var openWindow
+
+  var body: some Scene {
+    Window("Oriel · 局域网设备", id: "devices") {
+      Group {
+        if let model = state.model {
+          DevicesView(model: model, discovery: state.discovery)
+        } else if let error = state.error {
+          VStack {
+            Text(error)
+            Button("重试") { Task { await state.start() } }
+          }.padding()
+        } else {
+          ProgressView("正在启动 Oriel")
+        }
+      }
+      .frame(minWidth: 510, minHeight: 360)
+      .task { await state.start() }
+    }.defaultSize(width: 630, height: 510)
+    MenuBarExtra(
+      "Oriel",
+      systemImage: state.requestingMac == nil ? "macwindow.on.rectangle" : "person.badge.clock"
+    ) {
+      Button(state.requestingMac.map { "审批 \($0)…" } ?? "局域网设备…") {
+        openWindow(id: "devices")
+        NSApplication.shared.activate(ignoringOtherApps: true)
+      }
+      Divider()
+      Button("退出 Oriel") { NSApplication.shared.terminate(nil) }
+    }
+  }
+}
