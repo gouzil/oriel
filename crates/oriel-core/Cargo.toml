@@ -1,0 +1,26 @@
+[package]
+name = "oriel-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "oriel-bindgen"
+path = "src/bin/bindgen.rs"
+required-features = ["bindings"]
+
+[features]
+bindings = ["uniffi/cli"]
+
+[dependencies]
+hex = "0.4"
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls-webpki = "0.103"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+uniffi = { version = "0.31", features = ["tokio"] }
