@@ -1,0 +1,92 @@
+import Foundation
+
+enum SharingError: LocalizedError {
+  case unreachable, invalidMessage, unavailable
+
+  var errorDescription: String? {
+    switch self {
+    case .unreachable: return "无法连接这台 Mac"
+    case .invalidMessage: return "对端消息与当前授权状态不符"
+    case .unavailable: return "无法读取这个窗口"
+    }
+  }
+}
+
+enum MessageKind: UInt8 {
+  case hello = 0x01
+  case helloAck, matched, offer, commitPair, paired, receipt, end
+  case input = 0x30
+  case resize = 0x32
+  case operationResult
+  // Access negotiation has its own range. 0x10...0x12 belong to media streams.
+  case access = 0x60
+  case previewRequest, preview, controlRequest
+}
+
+enum Purpose: String, Codable { case pair, resume }
+struct SessionFeatures: OptionSet, Codable {
+  let rawValue: UInt32
+  // The low four bits are reserved for media capabilities.
+  static let jpegPreview = Self(rawValue: 1 << 8)
+  static let controlRequests = Self(rawValue: 1 << 9)
+  static let supported: Self = [.jpegPreview, .controlRequests]
+}
+
+struct Hello: Codable {
+  let name: String
+  let purpose: Purpose
+  let features: SessionFeatures?
+}
+struct Empty: Codable {}
+enum EndReason: String, Codable {
+  case rejected, cancelled, mismatch, revoked, needsPairing, expired, stopped
+
+  var label: String {
+    switch self {
+    case .rejected: return "配对请求已拒绝"
+    case .cancelled: return "配对已取消"
+    case .mismatch: return "配对码不一致，请重新配对"
+    case .revoked: return "设备信任已撤销"
+    case .needsPairing: return "源机要求重新审批"
+    case .expired: return "配对请求已过期"
+    case .stopped: return "连接已结束"
+    }
+  }
+}
+
+struct Permissions: Codable, Equatable {
+  var recording: Bool
+  var accessibility: Bool
+}
+
+struct WindowEntry: Identifiable, Codable, Equatable {
+  let id: String
+  let title: String
+}
+
+struct SharedWindow: Identifiable, Codable, Equatable {
+  let window: WindowEntry
+  let control: Bool
+  let controlRequested: Bool
+  var id: String { window.id }
+}
+
+struct AccessSnapshot: Codable, Equatable {
+  let permissions: Permissions
+  let windows: [SharedWindow]
+  var revision: UInt64
+}
+
+struct WindowRequest: Codable {
+  let id: String
+  let revision: UInt64
+}
+
+struct WindowPreview: Codable {
+  let request: WindowRequest
+  let image: Data
+}
+
+enum OperationResult: String, Codable {
+  case denied, unavailable
+}
