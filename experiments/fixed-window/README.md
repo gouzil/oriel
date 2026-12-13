@@ -51,7 +51,11 @@ probe=.build/release/window-probe
 3. 接收机切到本地应用并输入一个本地标记，确认投送窗没有新增输入尝试，源端没有对应投递。回到投送窗开始下一轮。部分键盘需按住 Fn 才能使用功能键。
 4. 任一误投、丢字或焦点异常，在接收窗按 F12 锁住本轮试投，保留出错前后的录像和计数。源机在每个事件前复核权限、窗口、焦点、指针和有效期。更换 Safari 键盘目标、关闭重开、跨 Space、撤销源机辅助功能权限分别单独复测。降级后在接收窗按 F8 发送一次无授权的 ⌘F 探针，核对源日志 `denied` 和后续 `postedToPID` 增量。若撤权使系统终止源进程，记录终止及接收端失联时间，重启后记录只读原因。
 
-试投使用 `CGEvent.postToPid`，参数选定的是进程。每次投递都可能遇到窗口焦点变化。`postedToPID` 表示调用已执行。实际落点、备忘录完整性及 B 是否变化均需独立验收。源机检查到权限或目标异常会锁住该次试投，重新试投需源机开启新会话。[Apple CGEvent](https://developer.apple.com/documentation/coregraphics/cgevent)
+投递优先进元素级辅助功能通道：点击用 `AXUIElementCopyElementAtPosition` 找到命中元素再 `AXPress`，滚动优先用滚动区动作、否则改垂直滚动条的值，查找词写进查找栏的 `AXTextField`。通道条件不满足时才退回 `CGEvent.postToPid`。`delivered` 事件记录实际走的通道（`ax` 或 `event`）和命中元素，`postedToPID` 只说明调用已执行。实际落点、备忘录完整性及 B 是否变化均需独立验收。[Apple AXUIElement](https://developer.apple.com/documentation/applicationservices/axuielement_h)
+
+源机在每个事件前复核权限、窗口、焦点、指针和有效期。任一环境条件不成立（焦点离开备忘录、编辑焦点变化、指针移动、Safari B 更换、辅助功能被撤销），本轮试投立即降为只读并作废未投递的手势，条件恢复后自动重新武装，不需要重开会话；只有接收窗显式停止或窗口销毁才终止会话。因此“撤销辅助功能”用例可以先撤权观察两端只读，再恢复权限确认能继续投递。
+
+接收端无法送出可靠合成输入时（例如虚拟机的合成键盘丢修饰键、合成鼠标落点漂移），样机还接受 `<run>/inject.jsonl` 里的手势行，格式为 `{"gesture":"click","x":0.43,"y":0.52}`，取值是投送画面内的归一化坐标。注入只替代手势来源，源机的窗口、焦点、指针和有效期校验照常执行，日志把这类尝试记为 `"injected":true`。
 
 ## 整理证据
 

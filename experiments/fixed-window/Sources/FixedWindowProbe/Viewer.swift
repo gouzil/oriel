@@ -34,6 +34,12 @@ final class FrameView: NSView {
         if event.keyCode == 100 { gesture?(.find, .zero, true); return } // F8, always unauthorized
         if event.keyCode == 101 { markRound?(); return } // F9
         if event.keyCode == 53 { gesture?(.escape, .zero, false); return }
+        // A remote keyboard that drops its command flag turns ⌘F into a bare f.
+        // The worksheet has no other use for that key, so treat it as find too.
+        if event.keyCode == 3, event.modifierFlags.intersection([.option, .control]).isEmpty {
+            gesture?(.find, .zero, false)
+            return
+        }
         guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
               let text = event.characters, text.count == 1, let key = Gesture(rawValue: text) else { return }
         gesture?(key, .zero, false)
@@ -125,6 +131,8 @@ final class Viewer: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in self?.poll() }
         RunLoop.main.add(timer, forMode: .common)
+        let injectTimer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.pollInject() }
+        RunLoop.main.add(injectTimer, forMode: .common)
     }
 
     private func log(_ name: String, _ fields: [String: Any]) {
@@ -170,6 +178,27 @@ final class Viewer: NSObject, NSWindowDelegate {
         if status.stringValue != reason { log("receiverStatus", ["reason": reason]) }
         status.stringValue = reason
     }
+    private var injectOffset: UInt64 = 0
+    private func pollInject() {
+        let url = exchange.file("inject.jsonl")
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        let end = (try? handle.seekToEnd()) ?? 0
+        if end < injectOffset { injectOffset = 0 }
+        guard end > injectOffset else { return }
+        try? handle.seek(toOffset: injectOffset)
+        let data = (try? handle.readToEnd()) ?? Data()
+        injectOffset = end
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let name = object["gesture"] as? String,
+                  let gesture = Gesture(rawValue: name) else { continue }
+            let x = object["x"] as? Double ?? 0
+            let y = object["y"] as? Double ?? 0
+            attempt(gesture, point: CGPoint(x: x, y: y), challenge: false, injected: true)
+        }
+    }
+
     private func poll() {
         if let state, !state.visibility.ended, ProcessInfo.processInfo.systemUptime - lastHeartbeat > 2 {
             clear("连接中断 · 等待同一会话")
@@ -230,8 +259,9 @@ final class Viewer: NSObject, NSWindowDelegate {
         NSApp.terminate(nil)
     }
 
-    private func attempt(_ gesture: Gesture, point: CGPoint, challenge: Bool) {
-        guard NSApp.isActive, window.isKeyWindow, let focus, let state else { return }
+    private func attempt(_ gesture: Gesture, point: CGPoint, challenge: Bool, injected: Bool = false) {
+        guard let focus, let state else { return }
+        if !injected, !(NSApp.isActive && window.isKeyWindow) { return }
         if state.grant == nil && !challenge && gesture != .stop {
             log("suppressed", ["gesture": gesture.rawValue, "reason": state.reason])
             return
@@ -248,7 +278,8 @@ final class Viewer: NSObject, NSWindowDelegate {
             }
             do { try self.exchange.write(attempt, to: "attempt-\(n).json") }
             catch { fail("无法写入测试事件：\(error.localizedDescription)") }
-            self.trace.record(challenge ? "denialChallenge" : "attempt", ["attempt": n, "gesture": gesture.rawValue])
+            self.trace.record(challenge ? "denialChallenge" : "attempt",
+                              ["attempt": n, "gesture": gesture.rawValue, "injected": injected])
         }
     }
 }

@@ -24,6 +24,19 @@
   document.body.classList.toggle('b', role === 'B');
   document.querySelector('h1').textContent = 'Safari ' + role + ' · ' + instance.slice(0, 8);
   const main = document.querySelector('main');
+  // An exposed control target: the accessibility channel can press an element,
+  // while a synthesized mouse event has to reach the page on its own.
+  const pressTarget = document.createElement('button');
+  pressTarget.id = 'press-target';
+  pressTarget.textContent = role + ' · 按我';
+  pressTarget.style.cssText = 'font:20px system-ui;position:fixed;left:500px;top:160px;padding:10px 20px;z-index:9';
+  main.append(pressTarget);
+  let presses = 0;
+  pressTarget.addEventListener('click', () => {
+    presses++;
+    pressTarget.textContent = role + ' · 按了 ' + presses + ' 次';
+    paint();
+  });
   for (let i = 1; i <= 80; i++) {
     const p = document.createElement('p');
     p.textContent = role + ' · ' + i + ' · oriel';

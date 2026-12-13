@@ -191,12 +191,13 @@ final class Source: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
                 trial.stop("观察者报告误投或焦点异常")
                 rejection = trial.reason
             }
-            let posted = rejection == nil && (safari.map { trial.send(request, to: $0) } ?? false)
-            if rejection == nil && !posted {
+            let delivery = rejection == nil ? safari.flatMap { trial.send(request, to: $0) } : nil
+            if rejection == nil && delivery == nil {
                 rejection = trial.grant == nil ? trial.reason : "无法在测试内容区域投递"
             }
-            trace.record(posted ? "postedToPID" : "denied", [
+            trace.record(delivery == nil ? "denied" : "delivered", [
                 "attempt": nextAttempt, "gesture": request.gesture.rawValue,
+                "channel": delivery?.channel ?? "", "detail": delivery?.detail ?? "",
                 "reason": rejection ?? "待两端核对实际落点", "rawSeq": sequence
             ])
             nextAttempt += 1

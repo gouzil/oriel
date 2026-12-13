@@ -61,7 +61,7 @@ def main():
         rows = [json.loads(line) for line in (run / "source.jsonl").read_text().splitlines()]
         denials = [r for r in rows if r["event"] == "denied"]
         if (len(denials) != 1 or denials[0]["reason"] != "没有本次试投授权"
-                or any(r["event"] == "postedToPID" for r in rows)):
+                or any(r["event"] in ("delivered", "postedToPID") for r in rows)):
             raise RuntimeError("未验证源端拒绝隐藏期间的无授权事件")
         receiver = [json.loads(line) for line in (run / "receiver.jsonl").read_text().splitlines()]
         if not any(r["event"] == "receiverStatus" and r["reason"] == terminal["reason"] for r in receiver):

@@ -81,12 +81,15 @@ def main():
         compared = sum("jpegChanged" in row for row in frames)
         print(f'| {phase} | {interval(left, "frame", "rawSeq")} | {len(frames)}／{changed} of {compared} | '
               f'{interval(draws[phase], "drawn", "seq")} | '
-              f'{r["attempt"] + r["denialChallenge"]}／{r["suppressed"]} | {s["postedToPID"]}／{s["denied"]} |')
+              f'{r["attempt"] + r["denialChallenge"]}／{r["suppressed"]} | '
+              f'{s["delivered"]}／{s["denied"]} |')
     rounds = [f"round-{i:02}" for i in range(1, 21)]
     print("\n双端均记录到标记的焦点轮次", sum(name in src and name in dst for name in rounds), "/ 20")
-    for event in ("postedToPID", "denied"):
+    for event in ("delivered", "denied"):
         counts = Counter(row["gesture"] for rows in src.values() for row in rows if row["event"] == event)
         print(event, dict(counts))
+    channels = Counter(row.get("channel") for rows in src.values() for row in rows if row["event"] == "delivered")
+    print("投递通道", dict(channels))
     if args.notes:
         expected = "\n".join(f"ORIEL-{i:02}-abc-0123456789" for i in range(1, 21))
         actual = args.notes.read_text(encoding="utf-8-sig").removesuffix("\n")
