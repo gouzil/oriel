@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -7,6 +8,8 @@ final class SourceSession: ObservableObject {
   @Published private(set) var windows: [WindowEntry] = []
   @Published private(set) var access: AccessSnapshot?
   @Published private(set) var inventoryError: String?
+  @Published private(set) var videoStats: VideoMetrics?
+  @Published private(set) var videoProblem: String?
 
   private let pin: String
   private let store: DeviceStore
@@ -22,6 +25,12 @@ final class SourceSession: ObservableObject {
   private var pendingPreview: WindowRequest?
   private var active = true
   private var recordingEpoch = 0
+  private var streamer: WindowStreamer?
+  private var videoWindow: String?
+  private var videoQuality: VideoQuality = .auto
+  private var activationObservers: [NSObjectProtocol] = []
+
+  var isStreaming: Bool { videoWindow != nil }
 
   init(
     channel: ControlChannel, features: SessionFeatures, store: DeviceStore,
@@ -79,10 +88,13 @@ final class SourceSession: ObservableObject {
     enumeration?.cancel()
     capture?.cancel()
     pendingPreview = nil
+    stopVideo(notifyPeer: false)
     windows = []
     access = nil
     requested.removeAll()
     controlled.removeAll()
+    videoStats = nil
+    videoProblem = nil
   }
 
   private func refreshAccess() throws {
@@ -103,6 +115,9 @@ final class SourceSession: ObservableObject {
       SharedWindow(
         window: $0, control: controlled.contains($0.id), controlRequested: requested.contains($0.id)
       )
+    }
+    if let streaming = videoWindow, !visible.contains(where: { $0.id == streaming }) {
+      stopVideo(notifyPeer: true)
     }
     var next = AccessSnapshot(
       permissions: permissions, windows: shares, revision: access?.revision ?? 0)
@@ -191,8 +206,93 @@ final class SourceSession: ObservableObject {
       // Both operations must pass the same per-window gate at dispatch.
       let result: OperationResult = permitted?.control == true ? .unavailable : .denied
       try channel.send(.operationResult, result)
+    case .videoStart:
+      guard features.contains(.windowVideo), permitted != nil else { return }
+      Task { await startVideo(request) }
+    case .videoStop:
+      stopVideo(notifyPeer: false)
     default:
       throw SharingError.invalidMessage
+    }
+  }
+
+  // MARK: - Picture
+
+  func setVideoQuality(_ quality: VideoQuality) {
+    videoQuality = quality
+    streamer?.updateQuality(quality)
+  }
+
+  /// Stops sharing the picture with the connected viewer, keeping the session.
+  func stopSharing() { stopVideo(notifyPeer: true) }
+
+  private func startVideo(_ request: WindowRequest) async {
+    let channel = self.channel
+    do {
+      try refreshAccess()
+      guard active, sharedWindow(for: request) != nil, source.permissions.recording else {
+        throw SharingError.unavailable
+      }
+      let window = try await source.capture(request.id)
+      stopVideo(notifyPeer: false)
+      videoProblem = nil
+      let streamer = WindowStreamer(
+        window: window, quality: videoQuality,
+        send: { data, keyframe, _ in _ = try? channel.sendFrame(data, keyframe: keyframe) },
+        failed: { [weak self] message in
+          DispatchQueue.main.async { self?.videoFailed(message) }
+        },
+        onStats: { [weak self] metrics in
+          DispatchQueue.main.async { self?.videoStats = metrics }
+        })
+      self.streamer = streamer
+      videoWindow = request.id
+      try await streamer.start()
+      observeActivation()
+      try channel.send(.videoStarted, VideoStatus(id: request.id, ok: true, message: ""))
+    } catch {
+      stopVideo(notifyPeer: false)
+      videoProblem = error.localizedDescription
+      try? channel.send(
+        .videoStarted,
+        VideoStatus(id: request.id, ok: false, message: error.localizedDescription))
+    }
+  }
+
+  private func videoFailed(_ message: String) {
+    guard videoWindow != nil else { return }
+    videoProblem = message
+    stopVideo(notifyPeer: true)
+  }
+
+  private func stopVideo(notifyPeer: Bool) {
+    activationObservers.forEach(NotificationCenter.default.removeObserver)
+    activationObservers.removeAll()
+    streamer?.stop()
+    streamer = nil
+    if let streaming = videoWindow {
+      if notifyPeer, let access {
+        try? channel.send(.videoStop, WindowRequest(id: streaming, revision: access.revision))
+      }
+      videoWindow = nil
+    }
+    videoStats = nil
+  }
+
+  private func observeActivation() {
+    guard activationObservers.isEmpty else { return }
+    for (name, active) in [
+      (NSApplication.didBecomeActiveNotification, true),
+      (NSApplication.didResignActiveNotification, false),
+    ] {
+      let observer = NotificationCenter.default.addObserver(
+        forName: name, object: nil, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.streamer?.applicationActivationChanged(active: active)
+        }
+      }
+      activationObservers.append(observer)
     }
   }
 }

@@ -28,8 +28,27 @@ final class SharingModel: ObservableObject {
   @Published private(set) var access: AccessSnapshot?
   @Published private(set) var preview: WindowPreview?
   @Published private(set) var operationResult: OperationResult?
+  @Published private(set) var watchingTitle: String?
+  @Published private(set) var viewerStats: VideoMetrics?
+  @Published private(set) var viewerProblem: String?
+  @Published var quality = VideoQuality.auto {
+    didSet { host?.setVideoQuality(quality) }
+  }
   private(set) var features: SessionFeatures = []
   private var requestedPreview: WindowRequest?
+  private var viewerWindow: ViewerWindow?
+  private var watchingID: String?
+  private var receiverStarted = false
+  private var startedVideo = false
+
+  var isWatching: Bool { watchingTitle != nil }
+  var watchingWindow: String? { watchingID }
+  var videoStats: VideoMetrics? {
+    side == .viewer ? viewerStats : host?.videoStats
+  }
+  var videoProblem: String? {
+    side == .viewer ? viewerProblem : host?.videoProblem
+  }
 
   var code: String { channel?.code ?? "" }
   var endpoints: String { channel?.endpoints ?? "" }
@@ -146,6 +165,14 @@ final class SharingModel: ObservableObject {
     deadline?.cancel()
     host?.stop()
     host = nil
+    channel?.stopVideo()
+    receiverStarted = false
+    closeViewer()
+    watchingTitle = nil
+    watchingID = nil
+    viewerStats = nil
+    viewerProblem = nil
+    startedVideo = false
     access = nil
     preview = nil
     requestedPreview = nil
@@ -217,6 +244,7 @@ final class SharingModel: ObservableObject {
         features = .supported.intersection(hello.features ?? [])
         deadline?.cancel()
         phase = .viewing
+        startReceiving()
       }
     case (.source, .comparing, .matched):
       phase = .canApprove
@@ -238,8 +266,24 @@ final class SharingModel: ObservableObject {
     case (.source, .paired, .receipt):
       reset("配对已完成")
     case (.source, .hosting, .previewRequest), (.source, .hosting, .controlRequest),
-      (.source, .hosting, .input), (.source, .hosting, .resize):
+      (.source, .hosting, .input), (.source, .hosting, .resize),
+      (.source, .hosting, .videoStart), (.source, .hosting, .videoStop):
       try host?.receive(kind, request: decoder.decode(WindowRequest.self, from: body))
+    case (.viewer, .viewing, .videoStarted):
+      let status = try decoder.decode(VideoStatus.self, from: body)
+      if !status.ok {
+        viewerProblem = status.message
+        notice = status.message
+        closeViewer()
+        watchingTitle = nil
+        watchingID = nil
+      }
+    case (.viewer, .viewing, .videoStop):
+      _ = try? decoder.decode(WindowRequest.self, from: body)
+      notice = "来源已停止共享"
+      closeViewer()
+      watchingTitle = nil
+      watchingID = nil
     case (.viewer, .viewing, .access):
       let next = try decoder.decode(AccessSnapshot.self, from: body)
       guard next.revision > (access?.revision ?? 0) else { throw SharingError.invalidMessage }
@@ -344,6 +388,85 @@ final class SharingModel: ObservableObject {
       try channel.send(.end, reason)
       armDeadline(seconds: 2)
     } catch { reset(reason.label) }
+  }
+
+  // MARK: - Picture
+
+  private func startReceiving() {
+    guard let channel, !receiverStarted else { return }
+    receiverStarted = true
+    let sink = FrameReceiver { [weak self] frame in
+      DispatchQueue.main.async { self?.viewerWindow?.receive(frame) }
+    }
+    do {
+      try channel.startVideo(sink)
+    } catch {
+      receiverStarted = false
+      notice = "无法接收画面 · \(error.localizedDescription)"
+    }
+  }
+
+  /// Starts watching one granted window. The window itself shows “连接中” until
+  /// the first picture arrives.
+  func watch(window id: String) {
+    guard phase == .viewing, let access,
+      let entry = access.viewableWindows.first(where: { $0.id == id })
+    else { return }
+    closeViewer()
+    viewerProblem = nil
+    viewerStats = nil
+    watchingID = id
+    watchingTitle = "\(entry.window.application) · \(entry.window.windowTitle)"
+    let viewer = ViewerWindow(
+      peer: peerName, windowTitle: entry.window.windowTitle, pin: peerPin ?? "")
+    viewer.onStats = { [weak self] metrics in
+      DispatchQueue.main.async { self?.viewerStats = metrics }
+    }
+    viewer.onClose = { [weak self] in self?.viewerClosed() }
+    viewerWindow = viewer
+    viewer.show()
+    do {
+      try channel?.send(.videoStart, WindowRequest(id: id, revision: access.revision))
+      startedVideo = true
+    } catch {
+      viewerProblem = error.localizedDescription
+      watchingID = nil
+      watchingTitle = nil
+      closeViewer()
+    }
+  }
+
+  func stopWatching() {
+    guard let id = watchingID else { return }
+    if let access {
+      try? channel?.send(.videoStop, WindowRequest(id: id, revision: access.revision))
+    }
+    watchingID = nil
+    watchingTitle = nil
+    viewerStats = nil
+    startedVideo = false
+    closeViewer()
+  }
+
+  /// The viewer closed the native window; tell the source to stop capturing.
+  private func viewerClosed() {
+    guard watchingID != nil else { return }
+    let id = watchingID
+    watchingID = nil
+    watchingTitle = nil
+    viewerWindow = nil
+    viewerStats = nil
+    if let id, let access, startedVideo {
+      try? channel?.send(.videoStop, WindowRequest(id: id, revision: access.revision))
+    }
+    startedVideo = false
+  }
+
+  private func closeViewer() {
+    guard let viewer = viewerWindow else { return }
+    viewerWindow = nil
+    viewer.onClose = nil
+    viewer.close()
   }
 
   func request(_ kind: MessageKind, window: String) {

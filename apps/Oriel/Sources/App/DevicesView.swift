@@ -81,7 +81,7 @@ struct DevicesView: View {
         Text(model.endpoints).font(.caption.monospaced()).textSelection(.enabled)
       }
       if let host = model.host {
-        SourceView(host: host)
+        SourceView(model: model, host: host)
       } else if let access = model.access {
         viewer(access)
       }
@@ -95,12 +95,35 @@ struct DevicesView: View {
     } else if access.viewableWindows.isEmpty {
       Text("等待源机允许查看窗口").foregroundStyle(.secondary)
     }
+    if let watching = model.watchingTitle {
+      VStack(alignment: .leading, spacing: 4) {
+        HStack {
+          Label(watching, systemImage: "play.rectangle").lineLimit(1)
+          Spacer()
+          Button("停止观看") { model.stopWatching() }
+        }
+        if let problem = model.videoProblem {
+          Text(problem).foregroundStyle(.red)
+        } else if let stats = model.videoStats {
+          Text(stats.summary).font(.caption).foregroundStyle(.secondary)
+        } else {
+          Text("连接中…").foregroundStyle(.secondary)
+        }
+      }
+    }
     ForEach(access.viewableWindows) { item in
       VStack(alignment: .leading, spacing: 8) {
         Text(item.window.title)
         HStack {
           Text(item.control ? "已授权控制" : "只读").foregroundStyle(.secondary)
           Spacer()
+          if model.features.contains(.windowVideo) {
+            if model.watchingWindow == item.id {
+              Button("停止观看") { model.stopWatching() }
+            } else {
+              Button("观看") { model.watch(window: item.id) }
+            }
+          }
           if model.features.contains(.jpegPreview) {
             Button("查看预览") { model.request(.previewRequest, window: item.id) }
           }
@@ -122,6 +145,7 @@ struct DevicesView: View {
 }
 
 private struct SourceView: View {
+  @ObservedObject var model: SharingModel
   @ObservedObject var host: SourceSession
 
   var body: some View {
@@ -171,6 +195,24 @@ private struct SourceView: View {
               }
             }
           }
+        }
+      }
+      if host.isStreaming {
+        Divider()
+        HStack {
+          Label("\(model.peerName) 正在观看", systemImage: "eye")
+          Spacer()
+          Button("停止共享", role: .destructive) { host.stopSharing() }
+        }
+        Picker("画面档位", selection: $model.quality) {
+          ForEach(VideoQuality.allCases) { Text($0.label).tag($0) }
+        }.pickerStyle(.segmented)
+        if let problem = host.videoProblem {
+          Text(problem).foregroundStyle(.red)
+        } else if let stats = host.videoStats {
+          Text(stats.summary).font(.caption).foregroundStyle(.secondary)
+        } else {
+          Text("正在发送画面…").foregroundStyle(.secondary)
         }
       }
       if host.hasViewingGrants {

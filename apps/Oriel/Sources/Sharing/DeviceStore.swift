@@ -58,6 +58,16 @@ final class DeviceStore {
     needsSave = false
   }
 
+  // Lab and CI builds do not have a stable code signature yet, so a Keychain
+  // item would prompt for the login password after every rebuild. The file
+  // store is opt-in through `ORIEL_DEVICE_STORE`, never used by a normal run.
+  static func file(at url: URL) throws -> DeviceStore {
+    let data = try? Data(contentsOf: url)
+    return try DeviceStore(data: data) { data in
+      try data.write(to: url, options: [.atomic])
+    }
+  }
+
   static func keychain(service: String = "dev.oriel.app.pairing.v1") throws -> DeviceStore {
     let item =
       [

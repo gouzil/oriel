@@ -24,17 +24,21 @@ struct LiveWindowPicker: View {
       WindowPickerView(
         catalog: catalog, history: history, selection: selected?.id,
         isDevelopmentPreview: false, tab: $tab, onSelect: select)
-      if let selected {
+      if let watching = model.watchingTitle {
         Divider()
-        HStack {
-          Label("已选择 \(selected.entry.windowTitle)", systemImage: "checkmark.circle")
-            .lineLimit(1)
-          Spacer()
-          if let preview = model.preview, preview.request.id == selected.id.windowID,
-            let image = NSImage(data: preview.image)
-          {
-            Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 110, maxHeight: 72)
-              .accessibilityLabel("窗口静态预览")
+        VStack(alignment: .leading, spacing: 4) {
+          HStack {
+            Label(watching, systemImage: "play.rectangle")
+              .lineLimit(1)
+            Spacer()
+            Button("停止观看") { model.stopWatching() }.controlSize(.small)
+          }
+          if let problem = model.videoProblem {
+            Text(problem).font(.caption).foregroundStyle(.red).lineLimit(2)
+          } else if let stats = model.viewerStats {
+            Text(stats.summary).font(.caption).foregroundStyle(.secondary)
+          } else {
+            Text("连接中…").font(.caption).foregroundStyle(.secondary)
           }
         }.padding(.horizontal, 16).padding(.vertical, 8)
       }
@@ -49,8 +53,6 @@ struct LiveWindowPicker: View {
       return
     }
     selection = window.id
-    if model.features.contains(.jpegPreview) {
-      model.request(.previewRequest, window: window.id.windowID)
-    }
+    model.watch(window: window.id.windowID)
   }
 }

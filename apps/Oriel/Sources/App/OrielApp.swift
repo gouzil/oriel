@@ -1,4 +1,5 @@
 import Combine
+import ScreenCaptureKit
 import SwiftUI
 
 @MainActor
@@ -14,8 +15,23 @@ final class AppState: ObservableObject {
     guard !starting, model == nil else { return }
     starting = true
     defer { starting = false }
+    // ScreenCaptureKit raises the system's screen-recording prompt. macOS does not
+    // list an app under Screen & System Audio Recording until it asks once, so ask
+    // when the permission is missing instead of waiting for a window list that can
+    // never arrive.
+    if !CGPreflightScreenCaptureAccess() {
+      Task.detached(priority: .utility) {
+        _ = try? await SCShareableContent.excludingDesktopWindows(
+          false, onScreenWindowsOnly: true)
+      }
+    }
     do {
-      let store = try DeviceStore.keychain()
+      let store: DeviceStore
+      if let path = ProcessInfo.processInfo.environment["ORIEL_DEVICE_STORE"] {
+        store = try DeviceStore.file(at: URL(fileURLWithPath: path))
+      } else {
+        store = try DeviceStore.keychain()
+      }
       let model = SharingModel(
         name: Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
         store: store, windows: MacWindows())

@@ -21,6 +21,9 @@ enum MessageKind: UInt8 {
   // Access negotiation has its own range. 0x10...0x12 belong to media streams.
   case access = 0x60
   case previewRequest, preview, controlRequest
+  // Lossy picture negotiation. Frames themselves travel as QUIC datagrams.
+  case videoStart = 0x70
+  case videoStop, videoStarted
 }
 
 enum Purpose: String, Codable { case pair, resume }
@@ -29,7 +32,8 @@ struct SessionFeatures: OptionSet, Codable {
   // The low four bits are reserved for media capabilities.
   static let jpegPreview = Self(rawValue: 1 << 8)
   static let controlRequests = Self(rawValue: 1 << 9)
-  static let supported: Self = [.jpegPreview, .controlRequests]
+  static let windowVideo = Self(rawValue: 1 << 10)
+  static let supported: Self = [.jpegPreview, .controlRequests, .windowVideo]
 }
 
 struct Hello: Codable {
@@ -107,6 +111,12 @@ struct WindowRequest: Codable {
 struct WindowPreview: Codable {
   let request: WindowRequest
   let image: Data
+}
+
+struct VideoStatus: Codable {
+  let id: String
+  let ok: Bool
+  let message: String
 }
 
 enum OperationResult: String, Codable {

@@ -1,12 +1,15 @@
 mod tls;
+mod video;
 mod wire;
 
 use std::fmt::Display;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use video::{FrameSink, VideoCounters, VideoReader};
 use rustls::pki_types::CertificateDer;
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::time::timeout;
@@ -154,6 +157,10 @@ pub struct Link {
     info: LinkInfo,
     send: mpsc::Sender<Vec<u8>>,
     receive: Mutex<RecvStream>,
+    runtime: tokio::runtime::Handle,
+    video_reader: std::sync::Mutex<Option<VideoReader>>,
+    send_counters: std::sync::Mutex<VideoCounters>,
+    video_sequence: AtomicU64,
 }
 
 fn format_endpoint(address: SocketAddr) -> String {
@@ -209,6 +216,7 @@ impl Link {
             remote_address: format_endpoint(remote),
         };
         let (sender, mut outgoing) = mpsc::channel::<Vec<u8>>(8);
+        let runtime = tokio::runtime::Handle::current();
         let writer = conn.clone();
         tokio::spawn(async move {
             while let Some(bytes) = outgoing.recv().await {
@@ -223,6 +231,10 @@ impl Link {
             info,
             send: sender,
             receive: Mutex::new(recv),
+            runtime,
+            video_reader: std::sync::Mutex::new(None),
+            send_counters: std::sync::Mutex::new(VideoCounters::default()),
+            video_sequence: AtomicU64::new(0),
         }))
     }
 }
@@ -247,7 +259,76 @@ impl Link {
         Ok(Packet { kind, payload })
     }
 
+    /// Starts the lossy picture stream. Starting again replaces the reader.
+    pub fn start_video(&self, sink: Arc<dyn FrameSink>) -> Result<(), CoreError> {
+        if self.conn.max_datagram_size().is_none() {
+            return Err(failure("peer does not accept QUIC datagrams"));
+        }
+        let mut slot = self.video_reader.lock().map_err(failure)?;
+        if let Some(previous) = slot.take() {
+            previous.stop();
+        }
+        *slot = Some(VideoReader::spawn(&self.runtime, self.conn.clone(), sink));
+        Ok(())
+    }
+
+    pub fn stop_video(&self) {
+        if let Ok(mut slot) = self.video_reader.lock() {
+            if let Some(reader) = slot.take() {
+                reader.stop();
+            }
+        }
+    }
+
+    /// Copies one encoded picture into QUIC datagrams. `sent_micros` is the
+    /// sender's wall clock at the FFI boundary, used for end-to-end traces.
+    pub fn send_frame(
+        &self,
+        frame: Vec<u8>,
+        keyframe: bool,
+        sent_micros: i64,
+    ) -> Result<u32, CoreError> {
+        let sequence = self.video_sequence.fetch_add(1, Ordering::Relaxed);
+        match video::send_picture(&self.conn, &frame, keyframe, sequence, sent_micros) {
+            Ok(chunks) => {
+                if let Ok(mut counters) = self.send_counters.lock() {
+                    counters.sent_frames += 1;
+                    counters.sent_datagrams += chunks as u64;
+                    if chunks == 0 {
+                        counters.send_failures += 1;
+                    }
+                }
+                Ok(chunks)
+            }
+            Err(message) => {
+                if let Ok(mut counters) = self.send_counters.lock() {
+                    counters.send_failures += 1;
+                }
+                Err(failure(message))
+            }
+        }
+    }
+
+    pub fn video_counters(&self) -> VideoCounters {
+        let sent = self
+            .send_counters
+            .lock()
+            .map(|counters| *counters)
+            .unwrap_or_default();
+        let received = self
+            .video_reader
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .and_then(|reader| reader.counters.lock().ok().map(|counters| *counters))
+            })
+            .unwrap_or_default();
+        received.merge(sent)
+    }
+
     pub fn close(&self) {
+        self.stop_video();
         self.conn.close(0u8.into(), b"closed");
     }
 }
