@@ -31,8 +31,34 @@ private enum AccessChecks {
     FileHandle.standardOutput.write(line)
   }
 
+  private static func checkNearbyLabels() {
+    func check(_ peer: PeerTrust?, _ status: String, _ action: String) {
+      let labels = NearbyDeviceLabels(peer: peer)
+      guard labels.status == status && labels.action == action else {
+        print("FAIL  expected \(status) / \(action), got \(labels.status) / \(labels.action)")
+        exit(1)
+      }
+    }
+    check(nil, "待审批", "请求配对")
+    var peer = PeerTrust(name: "Fixture")
+    check(peer, "待审批", "请求配对")
+    peer.approvedViewer = true
+    check(peer, "已批准为接收机", "请求配对")
+    peer.canConnectToSource = true
+    check(peer, "已双向配对", "连接")
+    peer.approvedViewer = false
+    check(peer, "已配对", "连接")
+    peer.canConnectToSource = false
+    check(peer, "待审批", "请求配对")
+    print("PASS  nearby status distinguishes pairing direction without changing the action")
+  }
+
   @MainActor static func main() async throws {
     let args = CommandLine.arguments
+    if args.dropFirst() == ["--check-nearby-labels"] {
+      checkNearbyLabels()
+      return
+    }
     if args.dropFirst() == ["--check-keychain"] {
       try checkKeychain()
       return

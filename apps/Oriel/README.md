@@ -34,6 +34,8 @@ scripts/preview-picker.sh --render build/picker-images
 
 ## 双机验收
 
+「附近的 Mac」中，「已批准为接收机」表示本机已批准对方接收。若本机也想接收对方的窗口，仍需点「请求配对」并由对方批准。双方均已批准后显示「已双向配对」。
+
 用两台测试 Mac 连接同一个局域网。在源机打开两个有不同标题的测试窗口 A 和 B。系统询问本地网络权限时，两台 Mac 均需允许。
 
 | 操作 | 两端应观察到的结果 |
@@ -59,6 +61,8 @@ Bonjour 服务 `_oriel._udp.local.` 发布设备名和公有证书。配对码�
 观看许可绑定系统启动会话、源进程及其启动时间、系统窗口 ID。源机只发送许可与当前可见窗口的交集。控制许可仅在当前连接有效。源机在处理请求和提交异步预览时复核权限，并每 250 毫秒检查系统权限变化。每次授权快照变更都会使旧版预览失效。
 
 ## 本机回归
+
+运行下方的 `scripts/build-app.sh --test` 后，可用 `build/access-checks --check-nearby-labels` 单独检查配对状态文案，无需联网或访问钥匙串。
 
 ```bash
 cargo test --locked --manifest-path crates/oriel-core/Cargo.toml

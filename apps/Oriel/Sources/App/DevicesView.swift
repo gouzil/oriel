@@ -16,12 +16,12 @@ struct DevicesView: View {
           if let problem = discovery.problem { Text(problem) }
           if discovery.machines.isEmpty { Text("正在查找局域网中的 Oriel…").foregroundStyle(.secondary) }
           ForEach(discovery.machines) { mac in
-            let known = model.peers[mac.id]?.canConnectToSource == true
+            let labels = NearbyDeviceLabels(peer: model.peers[mac.id])
             HStack {
               Text(mac.name)
               Spacer()
-              Text(known ? "已配对" : "待审批").foregroundStyle(.secondary)
-              Button(known ? "连接" : "请求配对") { model.connect(mac) }
+              Text(labels.status).foregroundStyle(.secondary)
+              Button(labels.action) { model.connect(mac) }
             }
           }
         }
