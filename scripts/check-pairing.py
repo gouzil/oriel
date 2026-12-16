@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import select
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -20,7 +21,22 @@ class Peer:
         if bonjour:
             args.append("--bonjour")
         self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.identity = self.read()
+        try:
+            self.identity = self.read()
+        except BaseException:
+            # A failed constructor never enters the caller's ExitStack.
+            for cleanup in (
+                lambda: self.process.kill() if self.process.poll() is None else None,
+                lambda: self.process.wait(timeout=5),
+                self.process.stdin.close,
+                self.process.stdout.close,
+            ):
+                try:
+                    cleanup()
+                except Exception as error:
+                    with contextlib.suppress(OSError, ValueError):
+                        print(f"{self.name}: startup cleanup failed: {error}", file=sys.stderr)
+            raise
 
     def read(self):
         if not select.select([self.process.stdout], [], [], 15)[0]:
