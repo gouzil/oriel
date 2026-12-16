@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize two clocks independently. A PID post is not a delivery receipt."""
+"""Summarize two clocks independently. A channel call is not a delivery receipt."""
 import argparse
 import json
 from collections import Counter, defaultdict
@@ -33,6 +33,11 @@ def interval(rows, event, key):
 
 def header(phases, role):
     return next(row for row in phases.get("selection", []) if row["event"] == role)
+
+
+def delivery_channel(row):
+    channel = row.get("channel")
+    return channel if channel in ("ax", "event") else "unknown"
 
 
 def main():
@@ -70,26 +75,32 @@ def main():
     started = datetime.fromtimestamp(sender["launched"], timezone.utc)
     print("源进程启动 UTC", started.isoformat(timespec="milliseconds"))
     print()
-    print("| 工况 | 源有效帧数及首末帧 UTC | 发布／JPEG 变化 | 接收绘制数及首末帧 UTC | 接收尝试／本地拦截 | 源投至 PID／拒绝 |")
-    print("|---|---|---|---|---|---|")
+    print("| 工况 | 源有效帧数及首末帧 UTC | 发布／JPEG 变化 | 接收绘制数及首末帧 UTC | 接收尝试／本地拦截 | 源调用（AX／event／未知） | 旧 postedToPID | 源拒绝 |")
+    print("|---|---|---|---|---|---|---|---|")
+    channels = Counter()
     for phase in dict.fromkeys([*src, *dst, *draws]):
         left, right = src.get(phase, []), dst.get(phase, [])
         s = Counter(row["event"] for row in left)
         r = Counter(row["event"] for row in right)
+        calls = Counter(delivery_channel(row) for row in left if row["event"] == "delivered")
+        channels.update(calls)
         frames = [row for row in left if row["event"] == "frame" and row["published"]]
         changed = sum(row.get("jpegChanged") is True for row in frames)
         compared = sum("jpegChanged" in row for row in frames)
         print(f'| {phase} | {interval(left, "frame", "rawSeq")} | {len(frames)}／{changed} of {compared} | '
               f'{interval(draws[phase], "drawn", "seq")} | '
               f'{r["attempt"] + r["denialChallenge"]}／{r["suppressed"]} | '
-              f'{s["delivered"]}／{s["denied"]} |')
+              f'{calls["ax"]}／{calls["event"]}／{calls["unknown"]} | '
+              f'{s["postedToPID"]} | {s["denied"]} |')
     rounds = [f"round-{i:02}" for i in range(1, 21)]
     print("\n双端均记录到标记的焦点轮次", sum(name in src and name in dst for name in rounds), "/ 20")
-    for event in ("delivered", "denied"):
-        counts = Counter(row["gesture"] for rows in src.values() for row in rows if row["event"] == event)
-        print(event, dict(counts))
-    channels = Counter(row.get("channel") for rows in src.values() for row in rows if row["event"] == "delivered")
+    for event in ("delivered", "denied", "postedToPID"):
+        counts = Counter(row.get("gesture", "unknown") for rows in src.values()
+                         for row in rows if row["event"] == event)
+        if event != "postedToPID" or counts:
+            print(event, dict(counts))
     print("投递通道", dict(channels))
+    print("源调用仅表示通道已执行，实际落点需另行核对。")
     if args.notes:
         expected = "\n".join(f"ORIEL-{i:02}-abc-0123456789" for i in range(1, 21))
         actual = args.notes.read_text(encoding="utf-8-sig").removesuffix("\n")
