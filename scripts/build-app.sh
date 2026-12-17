@@ -39,4 +39,6 @@ if [[ ${1:-} == --test ]]; then
     "${compiler[@]}" "${common[@]}" apps/Oriel/Tests/AccessChecks.swift -o build/access-checks
     xcrun swiftc -swift-version 5 -parse-as-library "$src/CoreBridge/VideoMetrics.swift" \
         apps/Oriel/Tests/VideoMetricsChecks.swift -o build/video-metrics-checks
+    xcrun swiftc -swift-version 5 -parse-as-library "$src/Sharing/VideoQualityQueue.swift" \
+        apps/Oriel/Tests/VideoQualityChecks.swift -o build/video-quality-checks
 fi

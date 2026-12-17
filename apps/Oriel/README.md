@@ -1,6 +1,6 @@
 # Oriel 局域网配对
 
-在两台运行 macOS 14 或更高版本的 Mac 上打开 Oriel。接收机可以查看源机单独允许的窗口标题和静态预览。源机可在连接期间逐窗授予或撤回控制权。单窗口连续画面由 ORIE-4 实现（[PR #4](https://github.com/gouzil/oriel/pull/4)，尚待验收和合并）；实际输入和改窗仍由 ORIE-5 接入。
+在两台运行 macOS 14 或更高版本的 Mac 上打开 Oriel。接收机可以查看源机单独允许的窗口标题和静态预览。源机可在连接期间逐窗授予或撤回控制权。单窗口连续画面由 ORIE-4 实现（[PR #4](https://github.com/gouzil/oriel/pull/4)，已合并；两台物理 Mac 的画质仍待实测）；实际输入和改窗仍由 ORIE-5 接入。
 
 ## 运行
 
@@ -90,18 +90,24 @@ Bonjour 服务 `_oriel._udp.local.` 发布设备名和公有证书。配对码�
 
 ## 本机回归
 
-运行下方的 `scripts/build-app.sh --test` 后，可用 `build/access-checks --check-nearby-labels` 单独检查配对状态文案，无需联网或访问钥匙串。
+`scripts/build-app.sh --test` 只构建应用和检查程序，不会自动执行检查。`video-metrics-checks` 验证合成时钟和指标文案，`video-quality-checks` 只检查队列逻辑：切档请求串行处理、保留最新选择、取消后忽略旧结果。两项检查都不采集屏幕，也不测实际帧率。另可用 `build/access-checks --check-nearby-labels` 单独检查配对状态文案，无需联网或访问钥匙串。
 
 ```bash
 cargo test --locked --manifest-path crates/oriel-core/Cargo.toml
 scripts/build-app.sh --test
 build/video-metrics-checks
+build/video-quality-checks
+```
+
+以下检查涉及钥匙串或本地配对，请在专用测试环境中单独运行：
+
+```bash
 build/access-checks --check-keychain
 python3 scripts/check-pairing.py
 python3 scripts/check-pairing.py --bonjour
 ```
 
-脚本启动两个独立进程并重启双方，使用临时身份库、测试窗口和可切换的权限。`--bonjour` 通过独立的 DNS-SD 测试服务发现进程。`scripts/build-app.sh --test` 已修复 Picker 和 ViewerWindow 的测试目标依赖；`build/video-metrics-checks` 是不依赖界面的合成时钟与文案检查，不替代双端实机验收。可用以下命令限制两个测试进程的 IP 出站连接，只允许回环，并保留系统 Bonjour 服务。
+`check-pairing.py` 启动两个独立进程并重启双方，使用临时身份库、测试窗口和可切换的权限。`--bonjour` 通过独立的 DNS-SD 测试服务发现进程。测试目标包含 Picker 和 ViewerWindow 的依赖。可用以下命令限制两个测试进程的 IP 出站连接，只允许回环，并保留系统 Bonjour 服务。
 
 ```bash
 sandbox-exec -p '(version 1) (allow default) (deny network-outbound (remote ip "*:*")) (allow network-outbound (remote ip "localhost:*"))' python3 scripts/check-pairing.py --bonjour
