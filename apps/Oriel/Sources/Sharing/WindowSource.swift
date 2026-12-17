@@ -7,6 +7,13 @@ protocol WindowSource {
   var permissions: Permissions { get }
   func windows() async throws -> [WindowEntry]
   func preview(_ id: String) async throws -> Data
+  /// Resolves the live ScreenCaptureKit window for streaming. Sources that
+  /// cannot capture (test fixtures) throw `.unavailable`.
+  func capture(_ id: String) async throws -> SCWindow
+}
+
+extension WindowSource {
+  func capture(_ id: String) async throws -> SCWindow { throw SharingError.unavailable }
 }
 
 @MainActor
@@ -48,6 +55,13 @@ struct MacWindows: WindowSource {
   }
 
   func windows() async throws -> [WindowEntry] { try await inventory().map(\.0) }
+
+  func capture(_ id: String) async throws -> SCWindow {
+    guard let window = try await inventory().first(where: { $0.0.id == id })?.1 else {
+      throw SharingError.unavailable
+    }
+    return window
+  }
 
   func preview(_ id: String) async throws -> Data {
     guard let window = try await inventory().first(where: { $0.0.id == id })?.1 else {

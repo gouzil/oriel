@@ -1,4 +1,5 @@
 import Foundation
+import ScreenCaptureKit
 import Security
 
 // A separate executable drives the production session and QUIC stack. Only
@@ -20,6 +21,45 @@ private final class FixtureWindows: WindowSource {
     let frame = "\(id)/\(captures)"
     while holdCapture { try await Task.sleep(for: .milliseconds(20)) }
     return Data(frame.utf8)
+  }
+}
+
+// A controlled window inventory with no WindowServer, TCC or real pixels.
+// Ordinary approved reads report that the synthetic source has no encoder.
+@MainActor
+private final class FixtureVideoWindows: WindowSource {
+  let permissions = Permissions(recording: true, accessibility: false)
+  private(set) var captureWindows: [String] = []
+  func windows() async throws -> [WindowEntry] {
+    [.init(id: "A", title: "Fixture A"), .init(id: "B", title: "Fixture B")]
+  }
+
+  func preview(_ id: String) async throws -> Data { Data("Synthetic \(id)".utf8) }
+
+  func capture(_ id: String) async throws -> SCWindow {
+    captureWindows.append(id)
+    throw SharingError.unavailable
+  }
+}
+
+/// Marks the start of an ordinary approval save, letting the test assert
+/// retirement precedes even a potentially slow write while the link survives.
+@MainActor
+private final class FixturePersistenceProbe {
+  weak var model: SharingModel?
+  var expectedRevokedPin: String?
+  var checked = false
+
+  func save(_ data: Data, at path: URL) throws {
+    if let pin = expectedRevokedPin {
+      precondition(model?.host == nil && model?.isWatching == false,
+                   "The active session must already be retired when revocation persistence begins")
+      precondition(model?.peerPin == pin,
+                   "Keep the current link available to deliver the revocation notice")
+      checked = true
+      expectedRevokedPin = nil
+    }
+    try data.write(to: path, options: .atomic)
   }
 }
 
@@ -63,11 +103,33 @@ private enum AccessChecks {
       try checkKeychain()
       return
     }
+    if args.dropFirst() == ["--check-video-loopback"] {
+      try await checkOrdinaryVideoRequests()
+      return
+    }
+    if args.dropFirst() == ["--check-scoped-video-compatibility"] {
+      checkScopedVideoCompatibility()
+      return
+    }
+    if args.dropFirst() == ["--check-scoped-video-schema"] {
+      try checkScopedVideoSchema()
+      return
+    }
+    if args.dropFirst() == ["--check-scoped-video-gate"] {
+      checkScopedVideoSendGate()
+      return
+    }
+    if args.dropFirst() == ["--check-hevc-picture"] {
+      checkHEVCPictureClassification()
+      return
+    }
     let path = URL(fileURLWithPath: args[1])
     let data = FileManager.default.fileExists(atPath: path.path) ? try Data(contentsOf: path) : nil
-    let store = try DeviceStore(data: data) { try $0.write(to: path, options: .atomic) }
+    let probe = FixturePersistenceProbe()
+    let store = try DeviceStore(data: data) { try probe.save($0, at: path) }
     let source = FixtureWindows()
     let model = SharingModel(name: args[2], store: store, windows: source)
+    probe.model = model
     let bonjour = args.contains("--bonjour")
     let discovery = Discovery(type: "_oriel-check._udp.")
     try await model.start(address: bonjour ? "[::]:0" : "[::1]:0")
@@ -94,6 +156,7 @@ private enum AccessChecks {
             "pending": access?.windows.filter(\.controlRequested).map(\.id) ?? [],
             "control": access?.windows.filter(\.control).map(\.id) ?? [],
             "operation": model.operationResult?.rawValue ?? "",
+            "retiredBeforeSave": probe.checked,
             "nearby": discovery.machines.map(\.name), "discoveryError": discovery.problem ?? "",
           ]
           result["recording"] = access?.permissions.recording
@@ -117,7 +180,14 @@ private enum AccessChecks {
         case "match": model.confirmCode()
         case "approve": model.approve()
         case "end": model.end(EndReason(rawValue: command["reason"] as! String)!)
-        case "revoke": model.revoke(model.peerPin ?? model.peers.keys.first!)
+        case "revoke":
+          let pin = model.peerPin ?? model.peers.keys.first!
+          if command["checkBeforeSave"] as? Bool == true {
+            precondition(model.host != nil && model.peerPin == pin,
+                         "This fixture checks revocation of the active approved viewer")
+            probe.expectedRevokedPin = pin
+          }
+          model.revoke(pin)
         case "permissions":
           source.permissions = Permissions(
             recording: command["recording"] as! Bool,
@@ -141,6 +211,177 @@ private enum AccessChecks {
     }
     model.stop()
     discovery.stop()
+  }
+
+  // Uses only synthetic A/B, fresh in-memory pairing records, and loopback
+  // transport. Each preview uses the current access revision and both are granted.
+  @MainActor private static func checkOrdinaryVideoRequests() async throws {
+    let sourceStore = try DeviceStore(data: nil) { _ in }
+    let viewerStore = try DeviceStore(data: nil) { _ in }
+    let listener = try await LocalTransport(identity: sourceStore.saved.identity, address: "[::1]:0")
+    defer { listener.stop() }
+    let dialer = try await LocalTransport(identity: viewerStore.saved.identity, address: "[::1]:0")
+    defer { dialer.stop() }
+    let target = try DiscoveredMac(
+      name: "Synthetic source", certificate: sourceStore.saved.identity.certificate,
+      addresses: ["[::1]:\(listener.port)"])
+    async let accepted = listener.accept()
+    let viewer = try await dialer.connect(to: target)
+    defer { viewer.close() }
+    // QUIC bidirectional streams only appear at the listener after the dialer
+    // writes the first packet, as the regular viewer does during resume.
+    try viewer.send(.hello, Hello(name: "Synthetic viewer", purpose: .resume, features: .supported))
+    let source = try await accepted
+    defer { source.close() }
+    let (hello, _) = try await source.receive()
+    precondition(hello == MessageKind.hello.rawValue)
+    try sourceStore.update {
+      $0[source.peerPin] = PeerTrust(name: "Synthetic viewer", approvedViewer: true,
+                                     allowedWindows: ["A", "B"])
+    }
+    let windows = FixtureVideoWindows()
+    let session = SourceSession(
+      channel: source, features: .supported, store: sourceStore, source: windows
+    ) { error in preconditionFailure("Unexpected source failure: \(error)") }
+    defer { session.stop() }
+    try session.start()
+
+    // start() emits the empty initial snapshot, then enumeration emits A+B.
+    for _ in 0..<2 {
+      let (raw, _) = try await viewer.receive()
+      precondition(raw == MessageKind.access.rawValue)
+    }
+    guard let access = session.access,
+          Set(access.viewableWindows.map(\.id)) == ["A", "B"]
+    else { preconditionFailure("Both ordinary fixture windows must be viewable") }
+
+    for window in ["A", "B"] {
+      try session.receive(.previewRequest, request: .init(id: window, revision: access.revision))
+      let (raw, body) = try await viewer.receive()
+      precondition(raw == MessageKind.preview.rawValue)
+      let preview = try JSONDecoder().decode(WindowPreview.self, from: body)
+      precondition(preview.request.id == window && preview.image == Data("Synthetic \(window)".utf8))
+    }
+    guard SessionFeatures.supported.contains(.scopedWindowVideo) else {
+      print("PASS  approved A/B keep separate static previews on this OS")
+      return
+    }
+    // Ordinary approved scoped requests give each fixture its own response.
+    // The fixture has no real window to capture.
+    do {
+      for (index, window) in ["A", "B"].enumerated() {
+        let stream = UInt64(index) + 1
+        try session.requestVideo(.init(id: window, revision: access.revision, stream: stream))
+        let (raw, body) = try await viewer.receive()
+        precondition(raw == MessageKind.videoStarted.rawValue)
+        let result = try JSONDecoder().decode(ScopedVideoStatus.self, from: body)
+        precondition(result.id == window && result.stream == stream && !result.ok)
+      }
+      precondition(windows.captureWindows == ["A", "B"],
+                   "each approved scoped request reached the synthetic capture provider")
+    }
+    // An already-authorized B selection can race an unrelated A grant
+    // update. Report rejection for that request; the next click can retry
+    // using the updated access revision.
+    session.allowViewing("A", allow: false)
+    let (updatedKind, updatedBody) = try await viewer.receive()
+    precondition(updatedKind == MessageKind.access.rawValue)
+    let updated = try JSONDecoder().decode(AccessSnapshot.self, from: updatedBody)
+    let delayed = ScopedVideoRequest(id: "B", revision: access.revision, stream: 3)
+    try session.requestVideo(delayed)
+    let (rejectedKind, rejectedBody) = try await viewer.receive()
+    precondition(rejectedKind == MessageKind.videoStarted.rawValue)
+    let rejected = try JSONDecoder().decode(ScopedVideoStatus.self, from: rejectedBody)
+    precondition(rejected.stream == delayed.stream && !rejected.ok)
+    precondition(windows.captureWindows == ["A", "B"])
+    try session.requestVideo(.init(id: "B", revision: updated.revision, stream: 4))
+    let (retryKind, retryBody) = try await viewer.receive()
+    precondition(retryKind == MessageKind.videoStarted.rawValue)
+    let retried = try JSONDecoder().decode(ScopedVideoStatus.self, from: retryBody)
+    precondition(retried.stream == 4 && retried.id == "B" && !retried.ok)
+    precondition(windows.captureWindows == ["A", "B", "B"])
+
+    // Verify the production Swift/Rust bridge labels ordinary synthetic data
+    // on the authenticated loopback transport without invoking a decoder.
+    let (frames, feed) = AsyncStream.makeStream(of: ReceivedFrame.self)
+    defer { feed.finish() }
+    try viewer.startVideo(FrameReceiver { frame in feed.yield(frame) })
+    defer { viewer.stopVideo() }
+    var pictures = frames.makeAsyncIterator()
+    for (index, window) in ["A", "B"].enumerated() {
+      let stream = UInt64(index) + 1
+      let marker = Data("Synthetic \(window)".utf8)
+      try viewer.watchVideo(stream: stream)
+      let count = try source.sendFrame(marker, keyframe: true, stream: stream)
+      precondition(count == 1)
+      guard let picture = await pictures.next() else {
+        preconditionFailure("Approved synthetic picture not delivered")
+      }
+      precondition(picture.stream == stream && picture.bytes == marker)
+    }
+    print("PASS  approved A/B keep separate static previews, start replies and scoped pictures")
+  }
+
+  private static func checkHEVCPictureClassification() {
+    // Metadata headers are synthetic. The test never submits this data to a
+    // decoder; it checks which units are classified as format versus picture.
+    func unit(_ kind: UInt8) -> Data { Data([0, 0, 0, 1, kind << 1, 1, 0x80]) }
+    let parameters = unit(32) + unit(33) + unit(34)
+    let key = HEVCBitstream.picture(parameters + unit(19))
+    precondition(key.parameterSets.count == 3, "HEVC VPS/SPS/PPS must be recognized")
+    precondition(key.nals.count == 1 && key.keyframe, "HEVC IDR must be a keyframe")
+    let predicted = HEVCBitstream.picture(parameters + unit(1))
+    precondition(predicted.parameterSets.count == 3)
+    precondition(predicted.nals.count == 1 && !predicted.keyframe)
+    print("PASS  HEVC parameter sets and ordinary IDR/P pictures classified correctly")
+  }
+
+  private static func checkScopedVideoSendGate() {
+    var sent = [String]()
+    let old = VideoSendGate()
+    let current = VideoSendGate()
+    old.send(keyframe: true) { sent.append("A pending") }
+    current.send(keyframe: true) { sent.append("B pending") }
+    precondition(sent.isEmpty)
+    old.close()
+    old.open()  // an old synthetic capture finishing cannot reopen a closed gate
+    old.send(keyframe: true) { sent.append("A late") }
+    current.open()
+    current.send(keyframe: false) { sent.append("B running") }
+    current.close()
+    current.send(keyframe: true) { sent.append("B late") }
+    precondition(sent == ["B pending", "B running"])
+    print("PASS  closing scope drops synthetic pending and late encoded frames")
+  }
+
+  private static func checkScopedVideoSchema() throws {
+    let codec = JSONEncoder()
+    let decode = JSONDecoder()
+    let start = ScopedVideoRequest(id: "Fixture B", revision: 9, stream: 2)
+    let startCopy = try decode.decode(ScopedVideoRequest.self, from: codec.encode(start))
+    precondition(startCopy == start)
+    let status = ScopedVideoStatus(id: start.id, stream: start.stream, ok: true, message: "")
+    let statusCopy = try decode.decode(ScopedVideoStatus.self, from: codec.encode(status))
+    precondition(statusCopy == status)
+    let stop = ScopedVideoStop(id: start.id, stream: start.stream)
+    let stopCopy = try decode.decode(ScopedVideoStop.self, from: codec.encode(stop))
+    precondition(stopCopy == stop)
+    print("PASS  start, status and stop preserve the same scoped window and stream")
+  }
+
+  private static func checkScopedVideoCompatibility() {
+    let legacy = SessionFeatures(rawValue: 1 << 10)
+    precondition(SessionFeatures.supported.intersection([legacy, .jpegPreview]) == [.jpegPreview],
+                 "Legacy continuous video must not be negotiated without a scoped-frame identity")
+    precondition(SessionFeatures.scopedWindowVideo.rawValue == 1 << 11)
+    let capable = SessionFeatures.available(canExcludeChildWindows: true)
+    let staticOnly = SessionFeatures.available(canExcludeChildWindows: false)
+    precondition(capable.intersection([.scopedWindowVideo, .jpegPreview])
+                   == [.scopedWindowVideo, .jpegPreview])
+    precondition(staticOnly.intersection([.scopedWindowVideo, .jpegPreview]) == [.jpegPreview])
+    if #available(macOS 14.2, *) { precondition(SessionFeatures.supported == capable) }
+    else { precondition(SessionFeatures.supported == staticOnly) }
+    print("PASS  older peers keep static preview; scoped video also requires macOS 14.2+")
   }
 
   @MainActor private static func checkKeychain() throws {

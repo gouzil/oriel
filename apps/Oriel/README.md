@@ -1,6 +1,6 @@
 # Oriel 局域网配对
 
-在两台运行 macOS 14 或更高版本的 Mac 上打开 Oriel。接收机可以查看源机单独允许的窗口标题和静态预览。源机可在连接期间逐窗授予或撤回控制权。连续画面由 ORIE-4 接入，实际输入和改窗由 ORIE-5 接入。
+在两台运行 macOS 14 或更高版本的 Mac 上打开 Oriel。接收机可以查看源机单独允许的窗口标题和静态预览。源机可在连接期间逐窗授予或撤回控制权。单窗口连续画面由 ORIE-4 实现（[PR #4](https://github.com/gouzil/oriel/pull/4)，尚待验收和合并）；实际输入和改窗仍由 ORIE-5 接入。
 
 ## 运行
 
@@ -30,7 +30,35 @@ scripts/preview-picker.sh --test
 scripts/preview-picker.sh --render build/picker-images
 ```
 
-`--render` 从一个离屏原生窗口导出 Apps 和 Recent 两张 PNG。示例独立编译，正式应用从当前 UniFFI 会话的 `AccessSnapshot` 构建 `WindowCatalog`。ORIE-4 可在 `LiveWindowPicker.select(_:)` 的授权复核后，用 `WindowTarget` 中的设备指纹和窗口 ID 打开单窗口流。
+`--render` 从一个离屏原生窗口导出 Apps 和 Recent 两张 PNG。示例独立编译，正式应用从当前 UniFFI 会话的 `AccessSnapshot` 构建 `WindowCatalog`。
+
+## 单窗口画面
+
+连续观看需要两端使用支持作用域视频的版本且运行 macOS 14.2 或更高版本。此版本可显式排除子窗口；较旧的应用或系统仍可配对和查看已授权的静态预览，但不会协商连续画面。
+
+接收机已连接源机、源机允许查看窗口时，在选择器点该窗口的一行即开始观看。底栏显示正在观看的窗口和「停止观看」，首帧到达前显示「连接中…」，之后用接收端单调时钟显示「点选至首帧入队」和「入队帧率」。入队指送入原生呈现队列，不等于屏幕实际显示；不报告单向网络延时、接收码率或端到端丢帧。
+
+源机用 ScreenCaptureKit 的单窗口过滤器（`SCContentFilter(desktopIndependentWindow:)`）采集所选窗口，VideoToolbox 实时编码 HEVC，编码后的帧带 32 字节帧头（观看编号、帧序号、分片序号、帧长、发送时刻）切成 QUIC datagram，走配对后的同一条加密连接，不占用可靠控制流。接收机只保留最新一帧，未收齐或已被新帧取代的旧帧直接丢弃并分别计数，再交给 VideoToolbox 解码。点击后接收端立即打开原生窗口，标题栏状态行显示「连接中…」，首帧解出后按画面像素尺寸调整窗口并置于前台；窗口标题为「设备名 · 窗口标题」，左上角显示来源字母与颜色标记。
+
+源机面板在发送时显示「<设备名> 正在观看」、画面档位与「停止共享」，以及在本机测得的编码帧率、HEVC 编码载荷码率、最近编码回调时延的 p50。编码载荷不包括网络开销，编码回调时延不是接收端解码或显示耗时。停止共享或源机撤回观看后，两端都会停止发送并关闭接收窗，接收端提示「来源已停止共享」。
+
+以上是指标的测量口径，不是性能承诺。自动档、手动档的实际配置与双端实测结果仍待单独验收。
+
+仅观看时不需要授予屏幕录制权限。源机在已配对的连接中需要共享窗口时，点击「打开屏幕录制设置」，由系统询问权限；没有授权时不会列出可共享窗口。
+
+## 单窗口画面验收
+
+用两台测试 Mac 连接同一个局域网，一台作源机，另一台作接收机；记录两端 macOS 版本与构建号、Oriel 版本。源机打开两个内容不同的窗口 A 和 B，只对 A 开启观看。
+
+| 步骤 | 两端应观察到的结果 |
+|---|---|
+| 缺录屏权限 | 仅启动或作为接收机时不出现录屏提示。已配对的源机未获录屏时，点「打开屏幕录制设置」，确认只在此时由系统处理授权；授权后源机面板才列出窗口。 |
+| 开始观看 | 接收机在选择器点 A 的一行。接收端先显示「连接中…」，随后原生窗口显示 A 的画面，标题为「设备名 · 窗口标题」，只出现 A，不出现 B 或桌面。记录面板的「点选至首帧入队」时延，另外确认真实画面出现。 |
+| 画质档位 | 依次切换 60 fps、30 fps、15 fps（另测自动档及前后台切换），每档运行 3×60 秒，另用持续变化的测试内容记录源端编码帧率、编码载荷码率和 p50，以及接收端的入队帧率；不能用档位名称代替实测结果。 |
+| 停止共享 | 源机面板点「停止共享」，接收窗关闭并提示「来源已停止共享」；重新点行可再次观看。 |
+| 截图 | 首帧后的接收窗、源机面板（观看者、档位、统计）、停止共享后的接收端状态，以及缺录屏权限时的系统提示。 |
+
+会话隔离基线已通过 Rust 7 项、Swift 测试构建、正常合成回环和配对回归，且构建产物通过严格签名校验。上述真实双机 GUI 验收尚未完成；不能用合成回环或纯统计测试代替。
 
 ## 双机验收
 
@@ -67,12 +95,13 @@ Bonjour 服务 `_oriel._udp.local.` 发布设备名和公有证书。配对码�
 ```bash
 cargo test --locked --manifest-path crates/oriel-core/Cargo.toml
 scripts/build-app.sh --test
+build/video-metrics-checks
 build/access-checks --check-keychain
 python3 scripts/check-pairing.py
 python3 scripts/check-pairing.py --bonjour
 ```
 
-脚本启动两个独立进程并重启双方，使用临时身份库、测试窗口和可切换的权限。`--bonjour` 通过独立的 DNS-SD 测试服务发现进程。可用以下命令限制两个测试进程的 IP 出站连接，只允许回环，并保留系统 Bonjour 服务。
+脚本启动两个独立进程并重启双方，使用临时身份库、测试窗口和可切换的权限。`--bonjour` 通过独立的 DNS-SD 测试服务发现进程。`scripts/build-app.sh --test` 已修复 Picker 和 ViewerWindow 的测试目标依赖；`build/video-metrics-checks` 是不依赖界面的合成时钟与文案检查，不替代双端实机验收。可用以下命令限制两个测试进程的 IP 出站连接，只允许回环，并保留系统 Bonjour 服务。
 
 ```bash
 sandbox-exec -p '(version 1) (allow default) (deny network-outbound (remote ip "*:*")) (allow network-outbound (remote ip "localhost:*"))' python3 scripts/check-pairing.py --bonjour

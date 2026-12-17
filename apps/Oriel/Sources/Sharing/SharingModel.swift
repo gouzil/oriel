@@ -28,8 +28,32 @@ final class SharingModel: ObservableObject {
   @Published private(set) var access: AccessSnapshot?
   @Published private(set) var preview: WindowPreview?
   @Published private(set) var operationResult: OperationResult?
+  @Published private(set) var watchingTitle: String?
+  @Published private(set) var viewerStats: VideoMetrics?
+  @Published private(set) var viewerProblem: String?
+  @Published var quality = VideoQuality.auto {
+    didSet { host?.setVideoQuality(quality) }
+  }
   private(set) var features: SessionFeatures = []
   private var requestedPreview: WindowRequest?
+  private var viewerWindow: ViewerWindow?
+  private var watchingID: String?
+  private var receiverStarted = false
+  private var videoLink = UUID()
+  private var videoScope = ScopedVideoState()
+  private var watchingStream: UInt64?
+  private var nextStream: UInt64 = 0
+  private var pendingKeyframe: ReceivedFrame?
+  private var videoDeadline: Task<Void, Never>?
+
+  var isWatching: Bool { watchingTitle != nil }
+  var watchingWindow: String? { watchingID }
+  var videoStats: VideoMetrics? {
+    side == .viewer ? viewerStats : host?.videoStats
+  }
+  var videoProblem: String? {
+    side == .viewer ? viewerProblem : host?.videoProblem
+  }
 
   var code: String { channel?.code ?? "" }
   var endpoints: String { channel?.endpoints ?? "" }
@@ -107,6 +131,9 @@ final class SharingModel: ObservableObject {
 
   private func attach(_ link: ControlChannel) {
     channel = link
+    videoLink = UUID()
+    videoScope.replaceConnection(videoLink)
+    nextStream = 0
     phase = .hello
     armDeadline(seconds: 8)
     Task {
@@ -146,6 +173,11 @@ final class SharingModel: ObservableObject {
     deadline?.cancel()
     host?.stop()
     host = nil
+    retireViewer(notifySource: false)
+    videoScope.replaceConnection(nil)
+    channel?.stopVideo()
+    receiverStarted = false
+    viewerProblem = nil
     access = nil
     preview = nil
     requestedPreview = nil
@@ -201,6 +233,7 @@ final class SharingModel: ObservableObject {
         ) { [weak self] error in
           if self?.channel === link { self?.reset(error.localizedDescription) }
         }
+        session.setVideoQuality(quality)
         host = session
         phase = .hosting
         try session.start()
@@ -217,6 +250,7 @@ final class SharingModel: ObservableObject {
         features = .supported.intersection(hello.features ?? [])
         deadline?.cancel()
         phase = .viewing
+        startReceiving()
       }
     case (.source, .comparing, .matched):
       phase = .canApprove
@@ -240,11 +274,45 @@ final class SharingModel: ObservableObject {
     case (.source, .hosting, .previewRequest), (.source, .hosting, .controlRequest),
       (.source, .hosting, .input), (.source, .hosting, .resize):
       try host?.receive(kind, request: decoder.decode(WindowRequest.self, from: body))
+    case (.source, .hosting, .videoStart):
+      guard features.contains(.scopedWindowVideo) else { return }
+      try host?.requestVideo(decoder.decode(ScopedVideoRequest.self, from: body))
+    case (.source, .hosting, .videoStop):
+      guard features.contains(.scopedWindowVideo) else { return }
+      host?.requestVideoStop(try decoder.decode(ScopedVideoStop.self, from: body))
+    case (.viewer, .viewing, .videoStarted):
+      guard features.contains(.scopedWindowVideo) else { return }
+      let status = try decoder.decode(ScopedVideoStatus.self, from: body)
+      guard status.id == watchingID, status.stream == watchingStream,
+            videoScope.acceptStarted(connection: videoLink, stream: status.stream, ok: status.ok)
+      else { return }
+      if status.ok {
+        if let frame = pendingKeyframe {
+          pendingKeyframe = nil
+          receiveVideo(frame, from: videoLink)
+        }
+      } else {
+        viewerProblem = status.message
+        notice = status.message
+        retireViewer(notifySource: false)
+      }
+    case (.viewer, .viewing, .videoStop):
+      guard features.contains(.scopedWindowVideo) else { return }
+      let stop = try decoder.decode(ScopedVideoStop.self, from: body)
+      guard stop.id == watchingID, stop.stream == watchingStream else { return }
+      notice = "来源已停止共享"
+      retireViewer(notifySource: false)
     case (.viewer, .viewing, .access):
       let next = try decoder.decode(AccessSnapshot.self, from: body)
       guard next.revision > (access?.revision ?? 0) else { throw SharingError.invalidMessage }
       preview = nil
       requestedPreview = nil
+      let grants = Set(next.viewableWindows.map(\.id))
+      videoScope.replaceGrants(grants)
+      if let watchingID, !grants.contains(watchingID) {
+        notice = "来源已停止共享"
+        retireViewer(notifySource: false)
+      }
       access = next
     case (.viewer, .viewing, .preview):
       let item = try decoder.decode(WindowPreview.self, from: body)
@@ -309,6 +377,13 @@ final class SharingModel: ObservableObject {
   }
 
   func revoke(_ pin: String) {
+    if channel?.peerPin == pin {
+      // Closing the source session shuts its send gate before potentially
+      // blocking on persistence. Keep the control link for the .revoked notice.
+      host?.stop()
+      host = nil
+      retireViewer(notifySource: false)
+    }
     do {
       try store.restrict { $0.removeValue(forKey: pin) }
       if channel?.peerPin == pin {
@@ -335,6 +410,7 @@ final class SharingModel: ObservableObject {
     }
     host?.stop()
     host = nil
+    retireViewer(notifySource: false)
     access = nil
     preview = nil
     requestedPreview = nil
@@ -344,6 +420,128 @@ final class SharingModel: ObservableObject {
       try channel.send(.end, reason)
       armDeadline(seconds: 2)
     } catch { reset(reason.label) }
+  }
+
+  // MARK: - Picture
+
+  private func startReceiving() {
+    guard features.contains(.scopedWindowVideo), let channel, !receiverStarted else { return }
+    let currentLink = videoLink
+    let sink = FrameReceiver { [weak self] frame in
+      DispatchQueue.main.async { self?.receiveVideo(frame, from: currentLink) }
+    }
+    do {
+      try channel.startVideo(sink)
+      receiverStarted = true
+    } catch {
+      notice = "无法接收画面 · \(error.localizedDescription)"
+    }
+  }
+
+  private func canPresent(connection: UUID, stream: UInt64) -> Bool {
+    phase == .viewing && watchingStream == stream
+      && videoScope.allowsPresentation(connection: connection, stream: stream)
+  }
+
+  private func receiveVideo(_ frame: ReceivedFrame, from connection: UUID) {
+    guard phase == .viewing, watchingStream == frame.stream,
+          videoScope.isCurrent(connection: connection, stream: frame.stream)
+    else { return }
+    if canPresent(connection: connection, stream: frame.stream) {
+      viewerWindow?.receive(frame)
+    } else if frame.keyframe {
+      // The datagram can arrive before its reliable start status. Keep at most
+      // one keyframe; never decode or show until that exact status succeeds.
+      pendingKeyframe = frame
+    }
+  }
+
+  /// Starts watching one granted window. Nothing is presented before approval.
+  func watch(window id: String) {
+    guard phase == .viewing, features.contains(.scopedWindowVideo),
+          receiverStarted, let channel, let access, nextStream < UInt64.max,
+          let entry = access.viewableWindows.first(where: { $0.id == id })
+    else { return }
+    let selectedAt = VideoStatistics.now()
+    retireViewer(notifySource: true)
+    guard phase == .viewing, self.channel === channel else { return }
+    viewerProblem = nil
+    viewerStats = nil
+    nextStream += 1
+    let stream = nextStream
+    let connection = videoLink
+    guard videoScope.begin(window: id, stream: stream) else { return }
+    watchingStream = stream
+    watchingID = id
+    watchingTitle = "\(entry.window.application) · \(entry.window.windowTitle)"
+    let viewer = ViewerWindow(
+      peer: peerName, windowTitle: entry.window.windowTitle, pin: peerPin ?? "",
+      selectedAt: selectedAt)
+    viewer.canPresent = { [weak self] in self?.canPresent(connection: connection, stream: stream) == true }
+    viewer.onFirstPicture = { [weak self] in
+      guard self?.canPresent(connection: connection, stream: stream) == true else { return }
+      self?.videoDeadline?.cancel()
+      self?.videoDeadline = nil
+    }
+    viewer.onStats = { [weak self] metrics in
+      DispatchQueue.main.async {
+        guard self?.canPresent(connection: connection, stream: stream) == true else { return }
+        self?.viewerStats = metrics
+      }
+    }
+    viewer.onClose = { [weak self] in
+      guard self?.videoLink == connection, self?.watchingStream == stream else { return }
+      self?.retireViewer(notifySource: true)
+    }
+    viewerWindow = viewer
+    viewer.show()
+    do {
+      try channel.watchVideo(stream: stream)
+      try channel.send(.videoStart, ScopedVideoRequest(id: id, revision: access.revision, stream: stream))
+      videoDeadline = Task { [weak self] in
+        do { try await Task.sleep(for: .seconds(8)) } catch { return }
+        guard let self, self.videoLink == connection, self.watchingStream == stream else { return }
+        self.notice = "等待窗口画面超时，可重新选择窗口"
+        self.viewerProblem = self.notice
+        self.retireViewer(notifySource: true)
+      }
+    } catch {
+      viewerProblem = error.localizedDescription
+      notice = error.localizedDescription
+      retireViewer(notifySource: true)
+    }
+  }
+
+  func stopWatching() { retireViewer(notifySource: true) }
+
+  private func retireViewer(notifySource: Bool) {
+    videoDeadline?.cancel()
+    videoDeadline = nil
+    let stop = watchingStream.flatMap { stream in
+      watchingID.map { ScopedVideoStop(id: $0, stream: stream) }
+    }
+    if let stop {
+      _ = videoScope.acceptStop(connection: videoLink, stream: stop.stream)
+      try? channel?.watchVideo(stream: 0)
+    }
+    watchingStream = nil
+    watchingID = nil
+    watchingTitle = nil
+    pendingKeyframe = nil
+    viewerStats = nil
+    if let viewer = viewerWindow {
+      viewerWindow = nil
+      viewer.onClose = nil
+      viewer.close()
+    }
+    guard notifySource, let stop else { return }
+    do {
+      try channel?.send(.videoStop, stop)
+    } catch {
+      // No acknowledged stop path remains. Tear down this link and make the
+      // source retire the watcher instead of leaving it silently active.
+      reset("无法停止观看 · \(error.localizedDescription)")
+    }
   }
 
   func request(_ kind: MessageKind, window: String) {

@@ -21,6 +21,9 @@ enum MessageKind: UInt8 {
   // Access negotiation has its own range. 0x10...0x12 belong to media streams.
   case access = 0x60
   case previewRequest, preview, controlRequest
+  // Lossy picture negotiation. Frames themselves travel as QUIC datagrams.
+  case videoStart = 0x70
+  case videoStop, videoStarted
 }
 
 enum Purpose: String, Codable { case pair, resume }
@@ -29,7 +32,20 @@ struct SessionFeatures: OptionSet, Codable {
   // The low four bits are reserved for media capabilities.
   static let jpegPreview = Self(rawValue: 1 << 8)
   static let controlRequests = Self(rawValue: 1 << 9)
-  static let supported: Self = [.jpegPreview, .controlRequests]
+  static let windowVideo = Self(rawValue: 1 << 10)
+  // The legacy bit stays reserved. Compatible older peers retain pairing and
+  // JPEG previews, while continuous video requires scoped control and frames.
+  static let scopedWindowVideo = Self(rawValue: 1 << 11)
+  static var supported: Self {
+    if #available(macOS 14.2, *) { return available(canExcludeChildWindows: true) }
+    return available(canExcludeChildWindows: false)
+  }
+
+  static func available(canExcludeChildWindows: Bool) -> Self {
+    var features: Self = [.jpegPreview, .controlRequests]
+    if canExcludeChildWindows { features.insert(.scopedWindowVideo) }
+    return features
+  }
 }
 
 struct Hello: Codable {
@@ -107,6 +123,24 @@ struct WindowRequest: Codable {
 struct WindowPreview: Codable {
   let request: WindowRequest
   let image: Data
+}
+
+struct ScopedVideoRequest: Codable, Equatable {
+  let id: String
+  let revision: UInt64
+  let stream: UInt64
+}
+
+struct ScopedVideoStatus: Codable, Equatable {
+  let id: String
+  let stream: UInt64
+  let ok: Bool
+  let message: String
+}
+
+struct ScopedVideoStop: Codable, Equatable {
+  let id: String
+  let stream: UInt64
 }
 
 enum OperationResult: String, Codable {

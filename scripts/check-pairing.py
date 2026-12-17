@@ -180,14 +180,14 @@ def run(directory, bonjour):
         print(f"PASS  cold restart  source {host['endpoints']}  viewer {client['endpoints']}  read-only", flush=True)
         viewer.command("preview")
         viewer.wait(preview=True)
-        source.command("revoke")
-        source.wait(phase="idle", peers=0)
+        source.command("revoke", checkBeforeSave=True)
+        source.wait(phase="idle", peers=0, retiredBeforeSave=True)
         viewer.wait(phase="idle", preview=False, windows=[], peers=0)
         viewer.connect(source)
         viewer.wait(phase="comparing", peers=0, windows=[])
         viewer.command("end", reason="cancelled")
         source.wait(phase="idle")
-        print("PASS  active trust revocation clears previews and requires reapproval", flush=True)
+        print("PASS  active trust revocation retires content before persistence, requires reapproval", flush=True)
 
     # Persist trust, then rotate the viewer's identity without changing its
     # display name. The new viewer must pair, and gets no previous grants.

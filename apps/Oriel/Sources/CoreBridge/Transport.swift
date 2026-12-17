@@ -78,5 +78,22 @@ final class ControlChannel {
     return (packet.kind, packet.payload)
   }
 
+  /// Starts the lossy picture reader. Frames may arrive on any thread.
+  func startVideo(_ sink: FrameSink) throws { try link.startVideo(sink: sink) }
+
+  func watchVideo(stream: UInt64) throws { try link.watchVideo(stream: stream) }
+  func stopVideo() { link.stopVideo() }
+
+  /// Copies one encoded HEVC picture into QUIC datagrams and returns the chunk
+  /// count. Safe to call from the encoder callback thread.
+  @discardableResult
+  func sendFrame(_ data: Data, keyframe: Bool, stream: UInt64) throws -> UInt32 {
+    try link.sendFrame(
+      stream: stream, frame: data, keyframe: keyframe,
+      sentMicros: Int64(Date().timeIntervalSince1970 * 1_000_000))
+  }
+
+  func videoCounters() -> VideoCounters { link.videoCounters() }
+
   func close() { link.close() }
 }

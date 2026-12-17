@@ -14,8 +14,14 @@ final class AppState: ObservableObject {
     guard !starting, model == nil else { return }
     starting = true
     defer { starting = false }
+
     do {
-      let store = try DeviceStore.keychain()
+      let store: DeviceStore
+      if let path = ProcessInfo.processInfo.environment["ORIEL_DEVICE_STORE"] {
+        store = try DeviceStore.file(at: URL(fileURLWithPath: path))
+      } else {
+        store = try DeviceStore.keychain()
+      }
       let model = SharingModel(
         name: Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
         store: store, windows: MacWindows())
