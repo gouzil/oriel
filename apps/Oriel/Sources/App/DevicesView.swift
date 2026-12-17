@@ -16,12 +16,12 @@ struct DevicesView: View {
           if let problem = discovery.problem { Text(problem) }
           if discovery.machines.isEmpty { Text("正在查找局域网中的 Oriel…").foregroundStyle(.secondary) }
           ForEach(discovery.machines) { mac in
-            let known = model.peers[mac.id]?.canConnectToSource == true
+            let labels = NearbyDeviceLabels(peer: model.peers[mac.id])
             HStack {
               Text(mac.name)
               Spacer()
-              Text(known ? "已配对" : "待审批").foregroundStyle(.secondary)
-              Button(known ? "连接" : "请求配对") { model.connect(mac) }
+              Text(labels.status).foregroundStyle(.secondary)
+              Button(labels.action) { model.connect(mac) }
             }
           }
         }
@@ -117,7 +117,7 @@ struct DevicesView: View {
         HStack {
           Text(item.control ? "已授权控制" : "只读").foregroundStyle(.secondary)
           Spacer()
-          if model.features.contains(.windowVideo) {
+          if model.features.contains(.scopedWindowVideo) {
             if model.watchingWindow == item.id {
               Button("停止观看") { model.stopWatching() }
             } else {
@@ -207,6 +207,9 @@ private struct SourceView: View {
         Picker("画面档位", selection: $model.quality) {
           ForEach(VideoQuality.allCases) { Text($0.label).tag($0) }
         }.pickerStyle(.segmented)
+        if let status = host.videoQualityStatus {
+          Text(status).font(.caption).foregroundStyle(.secondary)
+        }
         if let problem = host.videoProblem {
           Text(problem).foregroundStyle(.red)
         } else if let stats = host.videoStats {

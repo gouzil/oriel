@@ -15,23 +15,17 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   private let letter: String
   private let tint: NSColor
   private let statusLabel = NSTextField(labelWithString: "连接中…")
-  private var firstFrame = true
-  private var decodeSamples: [Double] = []
-  private var networkSamples: [Double] = []
-  private var displayed = 0
-  private var displayedSince = Date()
-  private var firstFrameMillis: Double = 0
-  private var counters = VideoCounters(
-    datagrams: 0, frames: 0, incomplete: 0, missing: 0, duplicates: 0, bytes: 0, malformed: 0,
-    sentFrames: 0, sentDatagrams: 0, sendFailures: 0)
+  private var measurements: ViewerVideoMeasurements
   private var timer: Timer?
   private var closed = false
-  private var started = Date()
 
+  var canPresent: (@MainActor () -> Bool)?
+  var onFirstPicture: (() -> Void)?
   var onClose: (() -> Void)?
   var onStats: ((VideoMetrics) -> Void)?
 
-  init(peer: String, windowTitle: String, pin: String) {
+  init(peer: String, windowTitle: String, pin: String, selectedAt: UInt64) {
+    measurements = ViewerVideoMeasurements(selectedAt: selectedAt)
     self.peer = peer
     self.windowTitle = windowTitle
     self.letter = PickerOrigin(id: pin, name: peer).letter
@@ -48,8 +42,8 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     window.titlebarAppearsTransparent = false
     window.contentMinSize = NSSize(width: 360, height: 260)
     window.contentView = makeContent()
-    decoder.onFrame = { [weak self] image, pts, frame in
-      self?.present(image, pts: pts, frame: frame)
+    decoder.onFrame = { [weak self] image, pts, _ in
+      self?.present(image, pts: pts)
     }
   }
 
@@ -80,25 +74,21 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     timer?.invalidate()
     timer = nil
     decoder.invalidate()
+    surface.clear()
     onClose?()
   }
 
   // MARK: - Presentation
 
-  private func present(_ image: CVImageBuffer, pts: CMTime, frame: ReceivedFrame) {
-    let decoded = Date()
+  private func present(_ image: CVImageBuffer, pts: CMTime) {
     guard let sample = sampleBuffer(image, pts: pts) else { return }
     DispatchQueue.main.async { [weak self] in
-      guard let self, !self.closed else { return }
+      guard let self, !self.closed, self.canPresent?() == true else { return }
       self.surface.enqueue(sample)
-      self.displayed += 1
-      self.networkSamples.append(Double(frame.assembledMicros - frame.sentMicros) / 1000)
-      self.decodeSamples.append(decoded.timeIntervalSince1970 * 1000 - Double(frame.assembledMicros) / 1000)
-      if self.networkSamples.count > 240 { self.networkSamples.removeFirst() }
-      if self.decodeSamples.count > 240 { self.decodeSamples.removeFirst() }
-      if self.firstFrame {
-        self.firstFrame = false
-        self.firstFrameMillis = Date().timeIntervalSince1970 * 1000 - Double(frame.sentMicros) / 1000
+      let now = VideoStatistics.now()
+      if self.measurements.recordEnqueue(at: now) {
+        self.onFirstPicture?()
+        self.publish(at: now)
         self.sizeToVideo(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
         self.window.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -149,33 +139,16 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
 
   private func startTimer() {
     timer?.invalidate()
-    displayedSince = Date()
-    displayed = 0
     timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-      self?.publish()
+      self?.publish(at: VideoStatistics.now())
     }
   }
 
-  private func publish() {
-    let elapsed = max(0.001, Date().timeIntervalSince(displayedSince))
-    displayedSince = Date()
-    var metrics = VideoMetrics()
-    metrics.frames = UInt64(displayed) + counters.frames
-    metrics.datagrams = counters.datagrams
-    metrics.incomplete = counters.incomplete
-    metrics.missing = counters.missing
-    metrics.fps = Double(displayed) / elapsed
-    metrics.networkMillis = VideoStatistics.percentile(networkSamples, 0.5)
-    metrics.decodeMillis = VideoStatistics.percentile(decodeSamples, 0.5)
-    metrics.firstFrameMillis = firstFrameMillis
-    metrics.bitrate = 0
-    displayed = 0
+  private func publish(at now: UInt64) {
+    guard let metrics = measurements.snapshot(at: now) else { return }
     onStats?(metrics)
-    statusLabel.stringValue = String(
-      format: "%.0f fps · 网络 %.0f ms · 解码 %.0f ms",
-      metrics.fps, metrics.networkMillis, metrics.decodeMillis)
+    statusLabel.stringValue = metrics.summary
   }
-
   // MARK: - Content
 
   private func makeContent() -> NSView {

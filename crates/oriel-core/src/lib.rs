@@ -259,16 +259,24 @@ impl Link {
         Ok(Packet { kind, payload })
     }
 
-    /// Starts the lossy picture stream. Starting again replaces the reader.
+    /// Starts one lossy picture reader for this connection.
     pub fn start_video(&self, sink: Arc<dyn FrameSink>) -> Result<(), CoreError> {
         if self.conn.max_datagram_size().is_none() {
             return Err(failure("peer does not accept QUIC datagrams"));
         }
         let mut slot = self.video_reader.lock().map_err(failure)?;
-        if let Some(previous) = slot.take() {
-            previous.stop();
+        if slot.is_some() {
+            return Err(failure("picture reader already started"));
         }
         *slot = Some(VideoReader::spawn(&self.runtime, self.conn.clone(), sink));
+        Ok(())
+    }
+
+    /// Selects one stream before reassembly; 0 drops all pictures.
+    pub fn watch_video(&self, stream: u64) -> Result<(), CoreError> {
+        let slot = self.video_reader.lock().map_err(failure)?;
+        let reader = slot.as_ref().ok_or_else(|| failure("picture reader not started"))?;
+        reader.watch(stream);
         Ok(())
     }
 
@@ -284,12 +292,13 @@ impl Link {
     /// sender's wall clock at the FFI boundary, used for end-to-end traces.
     pub fn send_frame(
         &self,
+        stream: u64,
         frame: Vec<u8>,
         keyframe: bool,
         sent_micros: i64,
     ) -> Result<u32, CoreError> {
         let sequence = self.video_sequence.fetch_add(1, Ordering::Relaxed);
-        match video::send_picture(&self.conn, &frame, keyframe, sequence, sent_micros) {
+        match video::send_picture(&self.conn, stream, &frame, keyframe, sequence, sent_micros) {
             Ok(chunks) => {
                 if let Ok(mut counters) = self.send_counters.lock() {
                     counters.sent_frames += 1;

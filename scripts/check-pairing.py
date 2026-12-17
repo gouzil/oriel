@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import select
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -20,7 +21,22 @@ class Peer:
         if bonjour:
             args.append("--bonjour")
         self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.identity = self.read()
+        try:
+            self.identity = self.read()
+        except BaseException:
+            # A failed constructor never enters the caller's ExitStack.
+            for cleanup in (
+                lambda: self.process.kill() if self.process.poll() is None else None,
+                lambda: self.process.wait(timeout=5),
+                self.process.stdin.close,
+                self.process.stdout.close,
+            ):
+                try:
+                    cleanup()
+                except Exception as error:
+                    with contextlib.suppress(OSError, ValueError):
+                        print(f"{self.name}: startup cleanup failed: {error}", file=sys.stderr)
+            raise
 
     def read(self):
         if not select.select([self.process.stdout], [], [], 15)[0]:
@@ -164,14 +180,14 @@ def run(directory, bonjour):
         print(f"PASS  cold restart  source {host['endpoints']}  viewer {client['endpoints']}  read-only", flush=True)
         viewer.command("preview")
         viewer.wait(preview=True)
-        source.command("revoke")
-        source.wait(phase="idle", peers=0)
+        source.command("revoke", checkBeforeSave=True)
+        source.wait(phase="idle", peers=0, retiredBeforeSave=True)
         viewer.wait(phase="idle", preview=False, windows=[], peers=0)
         viewer.connect(source)
         viewer.wait(phase="comparing", peers=0, windows=[])
         viewer.command("end", reason="cancelled")
         source.wait(phase="idle")
-        print("PASS  active trust revocation clears previews and requires reapproval", flush=True)
+        print("PASS  active trust revocation retires content before persistence, requires reapproval", flush=True)
 
     # Persist trust, then rotate the viewer's identity without changing its
     # display name. The new viewer must pair, and gets no previous grants.

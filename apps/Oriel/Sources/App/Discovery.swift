@@ -2,6 +2,22 @@ import Combine
 import Darwin
 import Foundation
 
+// An approved receiver is not necessarily a source this Mac can connect to.
+struct NearbyDeviceLabels {
+  let status: String
+  let action: String
+
+  init(peer: PeerTrust?) {
+    let canConnect = peer?.canConnectToSource == true
+    if peer?.approvedViewer == true {
+      status = canConnect ? "已双向配对" : "已批准为接收机"
+    } else {
+      status = canConnect ? "已配对" : "待审批"
+    }
+    action = canConnect ? "连接" : "请求配对"
+  }
+}
+
 final class Discovery: NSObject, ObservableObject, NetServiceDelegate, NetServiceBrowserDelegate {
   @Published private(set) var machines = [DiscoveredMac]()
   @Published private(set) var problem: String?

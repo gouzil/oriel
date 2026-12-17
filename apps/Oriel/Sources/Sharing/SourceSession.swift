@@ -9,6 +9,7 @@ final class SourceSession: ObservableObject {
   @Published private(set) var access: AccessSnapshot?
   @Published private(set) var inventoryError: String?
   @Published private(set) var videoStats: VideoMetrics?
+  @Published private(set) var videoQualityStatus: String?
   @Published private(set) var videoProblem: String?
 
   private let pin: String
@@ -26,11 +27,15 @@ final class SourceSession: ObservableObject {
   private var active = true
   private var recordingEpoch = 0
   private var streamer: WindowStreamer?
-  private var videoWindow: String?
+  private let videoLink = UUID()
+  private var videoScope = ScopedVideoState()
+  private var videoRequest: ScopedVideoRequest?
+  private var videoStartTask: Task<Void, Never>?
+  private var videoGate: VideoSendGate?
   private var videoQuality: VideoQuality = .auto
   private var activationObservers: [NSObjectProtocol] = []
 
-  var isStreaming: Bool { videoWindow != nil }
+  var isStreaming: Bool { videoRequest != nil }
 
   init(
     channel: ControlChannel, features: SessionFeatures, store: DeviceStore,
@@ -45,6 +50,7 @@ final class SourceSession: ObservableObject {
   }
 
   func start() throws {
+    videoScope.replaceConnection(videoLink)
     try refreshAccess()
     polling = Task {
       while !Task.isCancelled && active {
@@ -89,6 +95,7 @@ final class SourceSession: ObservableObject {
     capture?.cancel()
     pendingPreview = nil
     stopVideo(notifyPeer: false)
+    videoScope.replaceConnection(nil)
     windows = []
     access = nil
     requested.removeAll()
@@ -116,7 +123,8 @@ final class SourceSession: ObservableObject {
         window: $0, control: controlled.contains($0.id), controlRequested: requested.contains($0.id)
       )
     }
-    if let streaming = videoWindow, !visible.contains(where: { $0.id == streaming }) {
+    videoScope.replaceGrants(ids)
+    if let watching = videoRequest, !ids.contains(watching.id) {
       stopVideo(notifyPeer: true)
     }
     var next = AccessSnapshot(
@@ -128,6 +136,7 @@ final class SourceSession: ObservableObject {
   }
 
   func allowViewing(_ id: String, allow: Bool) {
+    if !allow, videoRequest?.id == id { stopVideo(notifyPeer: true) }
     do {
       try refreshAccess()
       if allow && !windows.contains(where: { $0.id == id }) { return }
@@ -157,6 +166,7 @@ final class SourceSession: ObservableObject {
   var hasViewingGrants: Bool { store.saved.peers[pin]?.allowedWindows.isEmpty == false }
 
   func stopAllViewing() {
+    stopVideo(notifyPeer: true)
     do {
       try store.restrict { $0[pin]?.allowedWindows.removeAll() }
       objectWillChange.send()
@@ -206,11 +216,6 @@ final class SourceSession: ObservableObject {
       // Both operations must pass the same per-window gate at dispatch.
       let result: OperationResult = permitted?.control == true ? .unavailable : .denied
       try channel.send(.operationResult, result)
-    case .videoStart:
-      guard features.contains(.windowVideo), permitted != nil else { return }
-      Task { await startVideo(request) }
-    case .videoStop:
-      stopVideo(notifyPeer: false)
     default:
       throw SharingError.invalidMessage
     }
@@ -226,59 +231,108 @@ final class SourceSession: ObservableObject {
   /// Stops sharing the picture with the connected viewer, keeping the session.
   func stopSharing() { stopVideo(notifyPeer: true) }
 
-  private func startVideo(_ request: WindowRequest) async {
-    let channel = self.channel
+  func requestVideo(_ request: ScopedVideoRequest) throws {
+    guard active, features.contains(.scopedWindowVideo) else { return }
+    try refreshAccess()
+    let target = WindowRequest(id: request.id, revision: request.revision)
+    guard sharedWindow(for: target) != nil, source.permissions.recording else {
+      try channel.send(.videoStarted, ScopedVideoStatus(
+        id: request.id, stream: request.stream, ok: false,
+        message: SharingError.unavailable.localizedDescription))
+      return
+    }
+    guard videoScope.begin(window: request.id, stream: request.stream) else { return }
+    stopVideo(notifyPeer: false)
+    videoProblem = nil
+    videoRequest = request
+    videoStartTask = Task { [weak self] in await self?.startVideo(request) }
+  }
+
+  func requestVideoStop(_ request: ScopedVideoStop) {
+    guard features.contains(.scopedWindowVideo),
+          videoRequest?.id == request.id, videoRequest?.stream == request.stream
+    else { return }
+    stopVideo(notifyPeer: false)
+  }
+
+  private func isCurrent(_ request: ScopedVideoRequest) -> Bool {
+    active && videoRequest == request
+      && videoScope.isCurrent(connection: videoLink, stream: request.stream)
+  }
+
+  private func startVideo(_ request: ScopedVideoRequest) async {
     do {
-      try refreshAccess()
-      guard active, sharedWindow(for: request) != nil, source.permissions.recording else {
-        throw SharingError.unavailable
-      }
       let window = try await source.capture(request.id)
-      stopVideo(notifyPeer: false)
-      videoProblem = nil
+      guard !Task.isCancelled, isCurrent(request) else { return }
+      try refreshAccess()
+      guard isCurrent(request) else { return }
+      let gate = VideoSendGate()
+      videoGate = gate
+      let channel = self.channel
       let streamer = WindowStreamer(
         window: window, quality: videoQuality,
-        send: { data, keyframe, _ in _ = try? channel.sendFrame(data, keyframe: keyframe) },
+        send: { data, keyframe, _ in
+          gate.send(keyframe: keyframe) { _ = try? channel.sendFrame(data, keyframe: keyframe, stream: request.stream) }
+        },
         failed: { [weak self] message in
-          DispatchQueue.main.async { self?.videoFailed(message) }
+          DispatchQueue.main.async { self?.videoFailed(request, message) }
         },
         onStats: { [weak self] metrics in
-          DispatchQueue.main.async { self?.videoStats = metrics }
+          DispatchQueue.main.async {
+            guard self?.isCurrent(request) == true else { return }
+            self?.videoStats = metrics
+          }
+        },
+        onQualityStatus: { [weak self] status in
+          DispatchQueue.main.async {
+            guard self?.isCurrent(request) == true else { return }
+            self?.videoQualityStatus = status
+          }
         })
       self.streamer = streamer
-      videoWindow = request.id
       try await streamer.start()
+      guard !Task.isCancelled, isCurrent(request) else { return }
+      try refreshAccess()
+      guard isCurrent(request) else { return }
+      try channel.send(.videoStarted, ScopedVideoStatus(
+        id: request.id, stream: request.stream, ok: true, message: ""))
+      guard videoScope.markReady(connection: videoLink, stream: request.stream) else { return }
+      gate.open()
       observeActivation()
-      try channel.send(.videoStarted, VideoStatus(id: request.id, ok: true, message: ""))
     } catch {
+      guard !Task.isCancelled, isCurrent(request) else { return }
       stopVideo(notifyPeer: false)
       videoProblem = error.localizedDescription
-      try? channel.send(
-        .videoStarted,
-        VideoStatus(id: request.id, ok: false, message: error.localizedDescription))
+      try? channel.send(.videoStarted, ScopedVideoStatus(
+        id: request.id, stream: request.stream, ok: false, message: error.localizedDescription))
     }
   }
 
-  private func videoFailed(_ message: String) {
-    guard videoWindow != nil else { return }
+  private func videoFailed(_ request: ScopedVideoRequest, _ message: String) {
+    guard isCurrent(request) else { return }
     videoProblem = message
     stopVideo(notifyPeer: true)
   }
 
   private func stopVideo(notifyPeer: Bool) {
+    videoGate?.close()
+    videoGate = nil
+    videoStartTask?.cancel()
+    videoStartTask = nil
     activationObservers.forEach(NotificationCenter.default.removeObserver)
     activationObservers.removeAll()
     streamer?.stop()
     streamer = nil
-    if let streaming = videoWindow {
-      if notifyPeer, let access {
-        try? channel.send(.videoStop, WindowRequest(id: streaming, revision: access.revision))
+    if let request = videoRequest {
+      _ = videoScope.acceptStop(connection: videoLink, stream: request.stream)
+      videoRequest = nil
+      if notifyPeer {
+        try? channel.send(.videoStop, ScopedVideoStop(id: request.id, stream: request.stream))
       }
-      videoWindow = nil
     }
     videoStats = nil
+    videoQualityStatus = nil
   }
-
   private func observeActivation() {
     guard activationObservers.isEmpty else { return }
     for (name, active) in [

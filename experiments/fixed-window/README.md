@@ -49,9 +49,9 @@ probe=.build/release/window-probe
 1. 接收机在投送窗按 F9，等标题显示 `round-01`。源机用户持续键入 `ORIEL-01-abc-0123456789` 并换行。后续每轮仅把两位轮次递增至 20。
 2. 同时在投送窗按 ⌘F，逐字键入 `oriel`。两端录像核对 A 的 Safari 原生查找栏及查找词，然后按 Esc、点击 A 的页面中部、在中部滚动。核对 A 的页面计数及位置、B 的查找栏及计数、备忘录插入点、源指针和 Space。网页的 ⌘F 计数只记录网页实际收到的按键，浏览器截获的快捷键要看原生查找栏。
 3. 接收机切到本地应用并输入一个本地标记，确认投送窗没有新增输入尝试，源端没有对应投递。回到投送窗开始下一轮。部分键盘需按住 Fn 才能使用功能键。
-4. 任一误投、丢字或焦点异常，在接收窗按 F12 锁住本轮试投，保留出错前后的录像和计数。源机在每个事件前复核权限、窗口、焦点、指针和有效期。更换 Safari 键盘目标、关闭重开、跨 Space、撤销源机辅助功能权限分别单独复测。降级后在接收窗按 F8 发送一次无授权的 ⌘F 探针，核对源日志 `denied` 和后续 `postedToPID` 增量。若撤权使系统终止源进程，记录终止及接收端失联时间，重启后记录只读原因。
+4. 任一误投、丢字或焦点异常，在接收窗按 F12 锁住本轮试投，保留出错前后的录像和计数。源机在每个事件前复核权限、窗口、焦点、指针和有效期。更换 Safari 键盘目标、关闭重开、跨 Space、撤销源机辅助功能权限分别单独复测。降级后在接收窗按 F8 发送一次无授权的 ⌘F 探针，核对源日志中对应的 `denied` 记录。撤权生效至恢复前，各通道的 `delivered` 和旧版 `postedToPID` 增量都应为零；只有拒绝记录不能排除同期仍有调用。若撤权使系统终止源进程，记录终止及接收端失联时间，重启后记录只读原因。
 
-投递优先进元素级辅助功能通道：点击用 `AXUIElementCopyElementAtPosition` 找到命中元素再 `AXPress`，滚动优先用滚动区动作、否则改垂直滚动条的值，查找词写进查找栏的 `AXTextField`。通道条件不满足时才退回 `CGEvent.postToPid`。`delivered` 事件记录实际走的通道（`ax` 或 `event`）和命中元素，`postedToPID` 只说明调用已执行。实际落点、备忘录完整性及 B 是否变化均需独立验收。[Apple AXUIElement](https://developer.apple.com/documentation/applicationservices/axuielement_h)
+投递优先进元素级辅助功能通道：点击用 `AXUIElementCopyElementAtPosition` 找到命中元素再 `AXPress`，滚动优先用滚动区动作、否则改垂直滚动条的值，查找词写进查找栏的 `AXTextField`。通道条件不满足时才退回 `CGEvent.postToPid`。`delivered` 事件记录实际走的通道（`ax` 或 `event`）和命中元素。报告按工况分别统计 AX、event 及通道缺失或无法识别的调用；旧版 `postedToPID` 事件单列，不计入新版通道。调用记录不是实际送达的凭据。实际落点、备忘录完整性及 B 是否变化均需独立验收。[Apple AXUIElement](https://developer.apple.com/documentation/applicationservices/axuielement_h)
 
 源机在每个事件前复核权限、窗口、焦点、指针和有效期。任一环境条件不成立（焦点离开备忘录、编辑焦点变化、指针移动、Safari B 更换、辅助功能被撤销），本轮试投立即降为只读并作废未投递的手势，条件恢复后自动重新武装，不需要重开会话；只有接收窗显式停止或窗口销毁才终止会话。因此“撤销辅助功能”用例可以先撤权观察两端只读，再恢复权限确认能继续投递。
 

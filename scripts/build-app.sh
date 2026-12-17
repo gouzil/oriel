@@ -22,19 +22,21 @@ mkdir -p "$generated" "$app/MacOS"
         --language swift --out-dir "$generated" --no-format
 )
 src="$root/apps/Oriel/Sources"
-common=("$generated/oriel_core.swift" "$src"/CoreBridge/*.swift "$src"/Sharing/*.swift "$src/App/Discovery.swift")
+common=("$generated/oriel_core.swift" "$src"/CoreBridge/*.swift "$src"/Sharing/*.swift
+    "$src"/Picker/*.swift "$src/App/Discovery.swift" "$src/App/ViewerWindow.swift")
 compiler=(xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos14.0"
     -Xcc "-fmodule-map-file=$generated/oriel_coreFFI.modulemap" -I "$generated"
     "$core/target/$profile/liboriel_core.a" -framework Security -framework SystemConfiguration
     -Xlinker -dead_strip)
 if [[ $profile == release ]]; then compiler+=(-O); fi
-"${compiler[@]}" "${common[@]}" "$src"/Picker/*.swift "$src/App/LiveWindowPicker.swift" \
-    "$src/App/OrielApp.swift" "$src/App/DevicesView.swift" "$src/App/ViewerWindow.swift" \
-    -o "$app/MacOS/Oriel"
+"${compiler[@]}" "${common[@]}" "$src/App/LiveWindowPicker.swift" \
+    "$src/App/OrielApp.swift" "$src/App/DevicesView.swift" -o "$app/MacOS/Oriel"
 cp apps/Oriel/Info.plist "$app/Info.plist"
 codesign --force --sign "${CODE_SIGN_IDENTITY:--}" "$root/build/Oriel.app"
 echo "Built build/Oriel.app"
 
 if [[ ${1:-} == --test ]]; then
     "${compiler[@]}" "${common[@]}" apps/Oriel/Tests/AccessChecks.swift -o build/access-checks
+    xcrun swiftc -swift-version 5 -parse-as-library "$src/CoreBridge/VideoMetrics.swift" \
+        apps/Oriel/Tests/VideoMetricsChecks.swift -o build/video-metrics-checks
 fi

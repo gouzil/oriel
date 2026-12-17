@@ -33,7 +33,19 @@ struct SessionFeatures: OptionSet, Codable {
   static let jpegPreview = Self(rawValue: 1 << 8)
   static let controlRequests = Self(rawValue: 1 << 9)
   static let windowVideo = Self(rawValue: 1 << 10)
-  static let supported: Self = [.jpegPreview, .controlRequests, .windowVideo]
+  // The legacy bit stays reserved. Compatible older peers retain pairing and
+  // JPEG previews, while continuous video requires scoped control and frames.
+  static let scopedWindowVideo = Self(rawValue: 1 << 11)
+  static var supported: Self {
+    if #available(macOS 14.2, *) { return available(canExcludeChildWindows: true) }
+    return available(canExcludeChildWindows: false)
+  }
+
+  static func available(canExcludeChildWindows: Bool) -> Self {
+    var features: Self = [.jpegPreview, .controlRequests]
+    if canExcludeChildWindows { features.insert(.scopedWindowVideo) }
+    return features
+  }
 }
 
 struct Hello: Codable {
@@ -113,10 +125,22 @@ struct WindowPreview: Codable {
   let image: Data
 }
 
-struct VideoStatus: Codable {
+struct ScopedVideoRequest: Codable, Equatable {
   let id: String
+  let revision: UInt64
+  let stream: UInt64
+}
+
+struct ScopedVideoStatus: Codable, Equatable {
+  let id: String
+  let stream: UInt64
   let ok: Bool
   let message: String
+}
+
+struct ScopedVideoStop: Codable, Equatable {
+  let id: String
+  let stream: UInt64
 }
 
 enum OperationResult: String, Codable {

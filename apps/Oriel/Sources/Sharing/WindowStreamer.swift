@@ -44,47 +44,182 @@ enum VideoQuality: String, CaseIterable, Identifiable {
   }
 }
 
+/// Serializes the final send with revoke/stop, independent of capture teardown.
+final class VideoSendGate: @unchecked Sendable {
+  private enum State { case starting, open, closed }
+  private let lock = NSLock()
+  private var state = State.starting
+  // Only the latest keyframe can be held during start, never an unbounded queue.
+  private var startingKeyframe: (() -> Void)?
+
+  func open() {
+    lock.withLock {
+      guard state == .starting else { return }
+      state = .open
+      startingKeyframe?()
+      startingKeyframe = nil
+    }
+  }
+
+  func close() {
+    lock.withLock {
+      state = .closed
+      startingKeyframe = nil
+    }
+  }
+
+  func send(keyframe: Bool, _ operation: @escaping () -> Void) {
+    lock.withLock {
+      switch state {
+      case .starting: if keyframe { startingKeyframe = operation }
+      case .open: operation()
+      case .closed: break
+      }
+    }
+  }
+}
+
+private struct QualityTarget: Equatable {
+  let fps: Int
+  let bitrate: Int
+
+  init(_ profile: (fps: Int, bitrate: Int)) {
+    fps = profile.fps
+    bitrate = profile.bitrate
+  }
+}
+
 /// Captures one window with ScreenCaptureKit and encodes HEVC with VideoToolbox.
 /// The stream starts only after the source explicitly allowed the window and
 /// stops as soon as the grant disappears.
 final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
   private let window: SCWindow
-  private let quality: VideoQuality
+  private var quality: VideoQuality
+  private var qualityQueue = VideoQualityQueue<QualityTarget>()
+  private var qualityTask: Task<Void, Never>?
+  private let onQualityStatus: (String) -> Void
   private let send: (Data, Bool, Int64) -> Void
   private let failed: (String) -> Void
   private let onStats: (VideoMetrics) -> Void
 
   private var stream: SCStream?
-  private var configuration: SCStreamConfiguration?
   private var encoder: VideoEncoder?
   private let sampleQueue = DispatchQueue(label: "dev.oriel.capture")
   private let lock = NSLock()
-  private var frames: UInt64 = 0
-  private var bytes: UInt64 = 0
+  private var hasEncoded = false
   private var pendingFrames: UInt64 = 0
   private var pendingBytes: UInt64 = 0
   private var encodeMillis: [Double] = []
-  private var startedAt = Date()
+  private var startedAt = VideoStatistics.now()
   private var statsTimer: Timer?
+  // Capture samples, encoder lifetime and active profile are serial.
   private var stopped = false
-  private(set) var profile: (fps: Int, bitrate: Int)
+  private var profile: (fps: Int, bitrate: Int)
+  // SCStream, the pending start and the timer are main-actor owned.
+  private var cancelled = false
 
   init(
     window: SCWindow, quality: VideoQuality,
     send: @escaping (Data, Bool, Int64) -> Void,
     failed: @escaping (String) -> Void,
-    onStats: @escaping (VideoMetrics) -> Void
+    onStats: @escaping (VideoMetrics) -> Void,
+    onQualityStatus: @escaping (String) -> Void
   ) {
     self.window = window
     self.quality = quality
     self.send = send
     self.failed = failed
     self.onStats = onStats
+    self.onQualityStatus = onQualityStatus
     self.profile = quality.profile(active: NSApplication.shared.isActive)
     super.init()
   }
 
-  func start() async throws {
+  @MainActor func start() async throws {
+    guard #available(macOS 14.2, *) else { throw SharingError.unavailable }
+    guard !cancelled else { throw CancellationError() }
+    let fps = sampleQueue.sync { profile.fps }
+    let configuration = makeConfiguration(fps: fps)
+    let filter = SCContentFilter(desktopIndependentWindow: window)
+    let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+    try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+    try await stream.startCapture()
+    guard !cancelled, !Task.isCancelled else {
+      try? await stream.stopCapture()
+      throw CancellationError()
+    }
+    self.stream = stream
+    startTimer()
+    enqueueQuality(for: quality.profile(active: NSApplication.shared.isActive))
+  }
+
+  @MainActor func stop() {
+    guard !cancelled else { return }
+    cancelled = true
+    qualityQueue.cancel()
+    qualityTask?.cancel()
+    qualityTask = nil
+    statsTimer?.invalidate()
+    statsTimer = nil
+    if let stream { stream.stopCapture { _ in } }
+    stream = nil
+    sampleQueue.async { [self] in
+      stopped = true
+      encoder?.invalidate()
+      encoder = nil
+    }
+  }
+
+  @MainActor func updateQuality(_ quality: VideoQuality) {
+    self.quality = quality
+    enqueueQuality(for: quality.profile(active: NSApplication.shared.isActive))
+  }
+
+  @MainActor func applicationActivationChanged(active: Bool) {
+    guard quality == .auto else { return }
+    enqueueQuality(for: quality.profile(active: active))
+  }
+
+  @MainActor private func enqueueQuality(for profile: (fps: Int, bitrate: Int)) {
+    guard !cancelled else { return }
+    qualityQueue.select(QualityTarget(profile))
+    onQualityStatus("正在应用档位…")
+    applyNextQuality()
+  }
+
+  @MainActor private func applyNextQuality() {
+    guard !cancelled, qualityTask == nil, let stream,
+          sampleQueue.sync(execute: { encoder != nil }),
+          let request = qualityQueue.next()
+    else { return }
+    qualityTask = Task { [weak self] in
+      guard let self else { return }
+      let target = request.value
+      let configuration = self.makeConfiguration(fps: target.fps)
+      var applied = false
+      if (try? await stream.updateConfiguration(configuration)) != nil,
+         !self.cancelled, !Task.isCancelled, self.stream === stream {
+        applied = self.sampleQueue.sync {
+          guard let encoder = self.encoder else { return false }
+          let profile = (fps: target.fps, bitrate: target.bitrate)
+          guard encoder.update(profile: profile) else { return false }
+          self.profile = profile
+          return true
+        }
+      }
+      guard !self.cancelled, !Task.isCancelled, self.stream === stream else { return }
+      let latest = self.qualityQueue.complete(request)
+      self.qualityTask = nil
+      if latest {
+        self.onQualityStatus(applied
+          ? "已设置采集上限 \(target.fps) fps · 编码目标 \(target.bitrate / 1_000_000) Mbps"
+          : "档位未完全应用，实际参数可能仍为上一档")
+      }
+      self.applyNextQuality()
+    }
+  }
+
+  @MainActor private func makeConfiguration(fps: Int) -> SCStreamConfiguration {
     let scale = NSScreen.main?.backingScaleFactor ?? 2
     let width = min(2560, max(320, Int(window.frame.width * scale)))
     let height = min(1600, max(200, Int(window.frame.height * scale)))
@@ -94,7 +229,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     configuration.pixelFormat = kCVPixelFormatType_32BGRA
     configuration.colorSpaceName = CGColorSpace.sRGB
     configuration.minimumFrameInterval = CMTime(
-      value: 1, timescale: CMTimeScale(profile.fps))
+      value: 1, timescale: CMTimeScale(fps))
     configuration.queueDepth = 3
     configuration.showsCursor = false
     configuration.ignoreShadowsSingleWindow = true
@@ -102,52 +237,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     configuration.preservesAspectRatio = true
     configuration.capturesAudio = false
     if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
-    let filter = SCContentFilter(desktopIndependentWindow: window)
-    let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-    try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-    try await stream.startCapture()
-    self.stream = stream
-    self.configuration = configuration
-    DispatchQueue.main.async { [weak self] in self?.startTimer() }
-  }
-
-  func stop() {
-    stopped = true
-    statsTimer?.invalidate()
-    statsTimer = nil
-    if let stream {
-      stream.stopCapture { _ in }
-    }
-    stream = nil
-    encoder?.invalidate()
-    encoder = nil
-  }
-
-  func updateQuality(_ quality: VideoQuality) {
-    let next = quality.profile(active: NSApplication.shared.isActive)
-    encoder?.update(bitrate: next.bitrate)
-    guard next.fps != profile.fps else {
-      profile = next
-      return
-    }
-    profile = next
-    applyFrameRate(next.fps)
-  }
-
-  func applicationActivationChanged(active: Bool) {
-    guard quality == .auto else { return }
-    let next = quality.profile(active: active)
-    if next.fps != profile.fps {
-      profile = next
-      applyFrameRate(next.fps)
-    }
-    encoder?.update(bitrate: next.bitrate)
-  }
-
-  private func applyFrameRate(_ fps: Int) {
-    guard let stream, let configuration else { return }
-    configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-    Task { try? await stream.updateConfiguration(configuration) }
+    return configuration
   }
 
   // MARK: - SCStreamOutput
@@ -169,14 +259,17 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
         profile: profile, send: send,
         onEncoded: { [weak self] millis, byteCount in self?.record(millis, byteCount) })
+      DispatchQueue.main.async { [weak self] in self?.applyNextQuality() }
     }
     encoder?.encode(buffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
-    guard !stopped else { return }
-    stopped = true
-    failed("窗口画面已结束 · \(error.localizedDescription)")
+    sampleQueue.async { [self] in
+      guard !stopped else { return }
+      stopped = true
+      failed("窗口画面已结束 · \(error.localizedDescription)")
+    }
   }
 
   private func record(_ millis: Double, _ byteCount: Int) {
@@ -190,30 +283,34 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
   private func startTimer() {
     statsTimer?.invalidate()
-    startedAt = Date()
+    lock.withLock {
+      pendingFrames = 0
+      pendingBytes = 0
+      encodeMillis.removeAll(keepingCapacity: true)
+    }
+    startedAt = VideoStatistics.now()
     statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
       self?.publish()
     }
   }
 
   private func publish() {
-    lock.lock()
-    let frameCount = pendingFrames
-    let byteCount = pendingBytes
-    pendingFrames = 0
-    pendingBytes = 0
-    frames += frameCount
-    bytes += byteCount
-    let samples = encodeMillis
-    lock.unlock()
-    let elapsed = max(0.001, Date().timeIntervalSince(startedAt))
-    var metrics = VideoMetrics()
-    metrics.frames = frames
-    metrics.fps = Double(frameCount) / elapsed
-    metrics.bitrate = Double(byteCount) * 8 / elapsed / 1_000_000
-    metrics.decodeMillis = VideoStatistics.percentile(samples, 0.5)
-    onStats(metrics)
-    startedAt = Date()
+    let now = VideoStatistics.now()
+    let elapsed = VideoStatistics.seconds(from: startedAt, to: now)
+    guard elapsed > 0 else { return }
+    let (frameCount, byteCount, samples) = lock.withLock {
+      let values = (pendingFrames, pendingBytes, encodeMillis)
+      pendingFrames = 0
+      pendingBytes = 0
+      return values
+    }
+    startedAt = now
+    hasEncoded = hasEncoded || frameCount > 0
+    guard hasEncoded else { return }
+    onStats(.source(
+      encodedFPS: Double(frameCount) / elapsed,
+      payloadMbps: Double(byteCount) * 8 / elapsed / 1_000_000,
+      encodeMedianMillis: frameCount > 0 ? VideoStatistics.median(samples) : nil))
   }
 }
 
@@ -242,18 +339,19 @@ final class VideoEncoder {
 
   var pixelSize: (width: Int, height: Int) { (width, height) }
 
-  func update(bitrate: Int) {
-    profile.bitrate = bitrate
-    guard let session else { return }
-    var value = bitrate
-    VTSessionSetProperty(
+  func update(profile: (fps: Int, bitrate: Int)) -> Bool {
+    guard let session else { return false }
+    let bitrateStatus = VTSessionSetProperty(
       session, key: kVTCompressionPropertyKey_AverageBitRate,
-      value: CFNumberCreate(kCFAllocatorDefault, .sInt64Type, &value))
+      value: profile.bitrate as CFNumber)
+    guard bitrateStatus == noErr else { return false }
+    self.profile = profile
+    return true
   }
 
   func encode(_ buffer: CVPixelBuffer, pts: CMTime) {
     guard let session else { return }
-    let started = Date()
+    let started = VideoStatistics.now()
     frameIndex += 1
     let duration = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
     let status = VTCompressionSessionEncodeFrame(
@@ -262,7 +360,7 @@ final class VideoEncoder {
     ) { [weak self] status, flags, sample in
       guard let self, status == noErr, let sample else { return }
       _ = flags
-      let millis = Date().timeIntervalSince(started) * 1000
+      let millis = VideoStatistics.seconds(from: started, to: VideoStatistics.now()) * 1000
       guard let data = HEVCBitstream.annexB(sample), !data.isEmpty else { return }
       let keyframe = HEVCBitstream.picture(data).keyframe
       let micros = Int64(Date().timeIntervalSince1970 * 1_000_000)

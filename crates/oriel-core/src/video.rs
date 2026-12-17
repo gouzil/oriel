@@ -6,22 +6,23 @@
 //! sender splits each picture into chunks; the receiver reassembles only the
 //! newest picture and reports drops instead of waiting.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use quinn::Connection;
 
-pub const HEADER: usize = 24;
+pub const HEADER: usize = 32;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 const MAGIC: [u8; 2] = *b"OV";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const FLAG_KEYFRAME: u8 = 1;
 
 /// A reassembled picture handed to the platform decoder.
 #[derive(Clone, uniffi::Record)]
 pub struct ReceivedFrame {
+    pub stream: u64,
     pub sequence: u64,
     pub keyframe: bool,
     pub bytes: Vec<u8>,
@@ -121,17 +122,30 @@ impl Pending {
 
 #[derive(Default)]
 pub struct Reassembler {
+    stream: u64,
     pending: Option<Pending>,
     last_sequence: Option<u64>,
     counters: VideoCounters,
 }
 
 impl Reassembler {
+    pub fn watch(&mut self, stream: u64) {
+        if self.stream != stream {
+            self.stream = stream;
+            self.pending = None;
+            self.last_sequence = None;
+        }
+    }
+
     /// Feeds one datagram. Returns a picture only when every chunk arrived.
     pub fn push(&mut self, datagram: &[u8], now: i64) -> Option<ReceivedFrame> {
         self.counters.datagrams += 1;
         if datagram.len() < HEADER || datagram[0..2] != MAGIC || datagram[2] != VERSION {
             self.counters.malformed += 1;
+            return None;
+        }
+        let stream = u64::from_be_bytes(datagram[24..32].try_into().unwrap());
+        if stream == 0 || stream != self.stream {
             return None;
         }
         let flags = datagram[3];
@@ -168,6 +182,12 @@ impl Reassembler {
             self.pending = Some(Pending::new(sequence, flags & FLAG_KEYFRAME != 0, frame_len, total, sent, now));
         }
         let pending = self.pending.as_mut().unwrap();
+        if total != pending.total || frame_len != pending.frame_len
+            || sent != pending.sent_micros || (flags & FLAG_KEYFRAME != 0) != pending.keyframe
+        {
+            self.counters.malformed += 1;
+            return None;
+        }
         if pending.present[index as usize] {
             pending.duplicates += 1;
             self.counters.duplicates += 1;
@@ -194,6 +214,7 @@ impl Reassembler {
         self.counters.frames += 1;
         self.counters.bytes += done.frame_len as u64;
         Some(ReceivedFrame {
+            stream,
             sequence: done.sequence,
             keyframe: done.keyframe,
             bytes: done.buffer,
@@ -214,11 +235,15 @@ impl Reassembler {
 /// Splits a picture into datagrams. Returns how many were handed to QUIC.
 pub fn send_picture(
     conn: &Connection,
+    stream: u64,
     frame: &[u8],
     keyframe: bool,
     sequence: u64,
     sent_micros: i64,
 ) -> Result<u32, String> {
+    if stream == 0 {
+        return Err("video needs an active stream".into());
+    }
     if frame.is_empty() || frame.len() > MAX_FRAME {
         return Err("picture does not fit the wire limit".into());
     }
@@ -245,6 +270,7 @@ pub fn send_picture(
         datagram.extend_from_slice(&(total as u16).to_be_bytes());
         datagram.extend_from_slice(&(frame.len() as u32).to_be_bytes());
         datagram.extend_from_slice(&sent_micros.to_be_bytes());
+        datagram.extend_from_slice(&stream.to_be_bytes());
         datagram.extend_from_slice(&frame[offset..end]);
         match conn.send_datagram(datagram.into()) {
             Ok(()) => sent += 1,
@@ -256,7 +282,8 @@ pub fn send_picture(
 }
 
 pub struct VideoReader {
-    pub stop: Arc<AtomicBool>,
+    stream: Arc<AtomicU64>,
+    task: tokio::task::JoinHandle<()>,
     pub counters: Arc<Mutex<VideoCounters>>,
 }
 
@@ -266,35 +293,34 @@ impl VideoReader {
         conn: Connection,
         sink: Arc<dyn FrameSink>,
     ) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stream = Arc::new(AtomicU64::new(0));
         let counters = Arc::new(Mutex::new(VideoCounters::default()));
-        let task_stop = stop.clone();
+        let task_stream = stream.clone();
         let task_counters = counters.clone();
-        runtime.spawn(async move {
+        let task = runtime.spawn(async move {
             let mut reassembler = Reassembler::default();
-            loop {
-                if task_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let datagram = match conn.read_datagram().await {
-                    Ok(datagram) => datagram,
-                    Err(_) => break,
-                };
-                let now = now_micros();
-                let picture = reassembler.push(&datagram, now);
-                if let Some(frame) = picture {
-                    sink.on_frame(frame);
+            while let Ok(datagram) = conn.read_datagram().await {
+                reassembler.watch(task_stream.load(Ordering::Acquire));
+                if let Some(frame) = reassembler.push(&datagram, now_micros()) {
+                    if frame.stream == task_stream.load(Ordering::Acquire) {
+                        sink.on_frame(frame);
+                    }
                 }
                 if let Ok(mut shared) = task_counters.lock() {
                     *shared = reassembler.counters();
                 }
             }
         });
-        Self { stop, counters }
+        Self { stream, task, counters }
+    }
+
+    pub fn watch(&self, stream: u64) {
+        self.stream.store(stream, Ordering::Release);
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.watch(0);
+        self.task.abort();
     }
 }
 
@@ -312,8 +338,37 @@ mod tests {
         out.extend_from_slice(&total.to_be_bytes());
         out.extend_from_slice(&(len as u32).to_be_bytes());
         out.extend_from_slice(&7i64.to_be_bytes());
+        out.extend_from_slice(&1u64.to_be_bytes());
         out.extend_from_slice(body);
         out
+    }
+
+    fn scoped_datagram(stream: u64, sequence: u32, index: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = datagram(sequence, index, 2, 8, true, body);
+        out[24..32].copy_from_slice(&stream.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn awaiting_new_window_never_mixes_previous_fragments() {
+        let mut r = Reassembler::default();
+        r.watch(1);
+        assert!(r.push(&scoped_datagram(1, 1, 0, b"AAAA"), 1).is_none());
+        assert_eq!(
+            r.push(&scoped_datagram(1, 1, 1, b"AAAA"), 2).map(|f| f.bytes),
+            Some(b"AAAAAAAA".to_vec()),
+            "a scoped window must first reconstruct its own complete picture"
+        );
+        assert!(r.push(&scoped_datagram(1, 2, 0, b"old!"), 3).is_none());
+        r.watch(2);
+        assert!(r.push(&scoped_datagram(2, 1, 0, b"BBBB"), 4).is_none());
+        assert!(r.push(&scoped_datagram(1, 2, 1, b"old!"), 5).is_none());
+        let frame = r.push(&scoped_datagram(2, 1, 1, b"BBBB"), 6).unwrap();
+        assert_eq!(frame.stream, 2);
+        assert_eq!(frame.bytes, b"BBBBBBBB");
+        r.watch(0);
+        assert!(r.push(&scoped_datagram(2, 2, 0, b"BBBB"), 7).is_none());
+        assert!(r.push(&scoped_datagram(2, 2, 1, b"BBBB"), 8).is_none());
     }
 
     #[test]
@@ -321,6 +376,7 @@ mod tests {
         let frame = vec![9u8; 100];
         let chunk = frame.len().div_ceil(2);
         let mut r = Reassembler::default();
+        r.watch(1);
         assert!(r.push(&datagram(1, 1, 2, 100, true, &frame[chunk..]), 10).is_none());
         let done = r.push(&datagram(1, 0, 2, 100, true, &frame[..chunk]), 11).unwrap();
         assert_eq!(done.bytes, frame);
@@ -333,6 +389,7 @@ mod tests {
     #[test]
     fn a_new_picture_discards_an_incomplete_one() {
         let mut r = Reassembler::default();
+        r.watch(1);
         r.push(&datagram(1, 0, 3, 90, true, &[1; 30]), 1);
         assert!(r.push(&datagram(2, 0, 1, 10, false, &[2; 10]), 2).is_some());
         assert_eq!(r.counters().incomplete, 1);
@@ -342,6 +399,7 @@ mod tests {
     #[test]
     fn gaps_are_counted_as_missing_pictures() {
         let mut r = Reassembler::default();
+        r.watch(1);
         assert!(r.push(&datagram(5, 0, 1, 4, false, &[1; 4]), 1).is_some());
         assert!(r.push(&datagram(8, 0, 1, 4, false, &[2; 4]), 2).is_some());
         assert_eq!(r.counters().missing, 2);
@@ -350,6 +408,7 @@ mod tests {
     #[test]
     fn duplicates_and_bad_lengths_are_rejected() {
         let mut r = Reassembler::default();
+        r.watch(1);
         r.push(&datagram(1, 0, 2, 8, false, &[1; 4]), 1);
         r.push(&datagram(1, 0, 2, 8, false, &[1; 4]), 2);
         assert_eq!(r.counters().duplicates, 1);

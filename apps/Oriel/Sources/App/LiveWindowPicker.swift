@@ -41,6 +41,17 @@ struct LiveWindowPicker: View {
             Text("连接中…").font(.caption).foregroundStyle(.secondary)
           }
         }.padding(.horizontal, 16).padding(.vertical, 8)
+      } else if let selected, let preview = model.preview,
+                preview.request.id == selected.id.windowID,
+                let image = NSImage(data: preview.image)
+      {
+        Divider()
+        HStack {
+          Text(selected.entry.windowTitle).lineLimit(1)
+          Spacer()
+          Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 110, maxHeight: 72)
+            .accessibilityLabel("窗口静态预览")
+        }.padding(.horizontal, 16).padding(.vertical, 8)
       }
     }.onChange(of: selected?.id) { _, target in
       if target == nil { selection = nil }
@@ -53,6 +64,10 @@ struct LiveWindowPicker: View {
       return
     }
     selection = window.id
-    model.watch(window: window.id.windowID)
+    if model.features.contains(.scopedWindowVideo) {
+      model.watch(window: window.id.windowID)
+    } else if model.features.contains(.jpegPreview) {
+      model.request(.previewRequest, window: window.id.windowID)
+    }
   }
 }

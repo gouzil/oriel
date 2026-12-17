@@ -43,14 +43,13 @@ enum HEVCBitstream {
   static func picture(_ data: Data) -> Picture {
     var picture = Picture()
     for unit in nalUnits(data) {
-      guard let first = unit.first else { continue }
-      switch first & 0x1F {
+      guard unit.count >= 2, let first = unit.first else { continue }
+      let kind = (first >> 1) & 0x3F
+      switch kind {
       case vps, sps, pps: picture.parameterSets.append(unit)
       default:
         picture.nals.append(unit)
-        if (16...23).contains(first & 0x1F) || (32...34).contains(first & 0x1F) {
-          picture.keyframe = true
-        }
+        if (16...23).contains(kind) { picture.keyframe = true }
       }
     }
     return picture
@@ -225,33 +224,4 @@ final class FrameReceiver: FrameSink, @unchecked Sendable {
   }
 
   func onFrame(frame: ReceivedFrame) { handler(frame) }
-}
-
-enum VideoStatistics {
-  static func percentile(_ samples: [Double], _ fraction: Double) -> Double {
-    guard !samples.isEmpty else { return 0 }
-    let sorted = samples.sorted()
-    let index = min(sorted.count - 1, max(0, Int((Double(sorted.count - 1) * fraction).rounded())))
-    return sorted[index]
-  }
-}
-
-struct VideoMetrics: Equatable {
-  var frames: UInt64 = 0
-  var datagrams: UInt64 = 0
-  var incomplete: UInt64 = 0
-  var missing: UInt64 = 0
-  var firstFrameMillis: Double = 0
-  var networkMillis: Double = 0
-  var decodeMillis: Double = 0
-  var fps: Double = 0
-  var bitrate: Double = 0
-
-  var summary: String {
-    guard frames > 0 else { return "等待画面" }
-    let lost = incomplete + missing
-    return String(
-      format: "%.0f fps · %.1f Mbps · 网络 %.0f ms · 解码 %.0f ms · 丢帧 %llu",
-      fps, bitrate, networkMillis, decodeMillis, lost)
-  }
 }
