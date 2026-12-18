@@ -13,7 +13,8 @@ case "$profile" in
     release) cargo_profile=release ;;
     *) echo "PROFILE must be debug or release" >&2; exit 2 ;;
 esac
-mkdir -p "$generated" "$app/MacOS"
+mkdir -p "$generated"
+if [[ ${1:-} != --benchmark-encoder ]]; then mkdir -p "$app/MacOS"; fi
 (
     cd "$core"
     cargo build --locked --features bindings --bin oriel-bindgen
@@ -29,6 +30,12 @@ compiler=(xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-a
     "$core/target/$profile/liboriel_core.a" -framework Security -framework SystemConfiguration
     -Xlinker -dead_strip)
 if [[ $profile == release ]]; then compiler+=(-O); fi
+if [[ ${1:-} == --benchmark-encoder ]]; then
+    "${compiler[@]}" "${common[@]}" -D ORIEL_ENCODER_BENCHMARK \
+        apps/Oriel/Tests/EncoderBenchmark.swift apps/Oriel/Tests/EncoderSoak.swift \
+            -o build/oriel-encoder-benchmark
+    exit 0
+fi
 "${compiler[@]}" "${common[@]}" "$src/App/LiveWindowPicker.swift" \
     "$src/App/OrielApp.swift" "$src/App/DevicesView.swift" -o "$app/MacOS/Oriel"
 cp apps/Oriel/Info.plist "$app/Info.plist"

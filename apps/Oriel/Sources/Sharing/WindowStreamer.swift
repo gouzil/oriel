@@ -324,6 +324,53 @@ final class VideoEncoder {
   private let onEncoded: (Double, Int) -> Void
   private var frameIndex: Int64 = 0
 
+  #if ORIEL_ENCODER_BENCHMARK
+  struct BenchmarkOutput {
+    let submitted: CMTime
+    let returned: CMTime?
+    let status: OSStatus
+    let flags: VTEncodeInfoFlags
+    let millis: Double?
+    let completedNS: UInt64
+    let hasVCL: Bool
+    let keyframe: Bool
+    let payloadBytes: Int
+  }
+
+  var benchmarkOutput: ((BenchmarkOutput) -> Void)?
+
+  var benchmarkSubmitStatus: ((CMTime, OSStatus, VTEncodeInfoFlags) -> Void)?
+  private(set) var benchmarkCreateStatus: OSStatus?
+  private(set) var benchmarkPrepareStatus: OSStatus?
+  private(set) var benchmarkDrainStatus: OSStatus?
+  private(set) var benchmarkUpdateStatus: OSStatus?
+  private(set) var benchmarkCreateProperties: [(String, OSStatus)] = []
+
+  func benchmarkReadback() -> [String: String] {
+    guard let session else { return ["session": "unavailable"] }
+    let keys = [
+      ("MaxKeyFrameInterval", kVTCompressionPropertyKey_MaxKeyFrameInterval),
+      ("MaxKeyFrameIntervalDuration", kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration),
+      ("ExpectedFrameRate", kVTCompressionPropertyKey_ExpectedFrameRate),
+      ("AverageBitRate", kVTCompressionPropertyKey_AverageBitRate),
+      ("hardware", kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder),
+    ]
+    var snapshot = ["session": "available"]
+    for (name, key) in keys {
+      var result: Unmanaged<CFTypeRef>?
+      let status = VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: &result)
+      let value = result?.takeRetainedValue()
+      snapshot[name + "_status"] = String(status)
+      if status == noErr, let number = value as? NSNumber {
+        snapshot[name] = name == "hardware" ? (number.boolValue ? "hardware" : "software") : number.stringValue
+      } else {
+        snapshot[name] = "unknown"
+      }
+    }
+    return snapshot
+  }
+  #endif
+
   init(
     width: Int, height: Int, profile: (fps: Int, bitrate: Int),
     send: @escaping (Data, Bool, Int64) -> Void,
@@ -344,6 +391,9 @@ final class VideoEncoder {
     let bitrateStatus = VTSessionSetProperty(
       session, key: kVTCompressionPropertyKey_AverageBitRate,
       value: profile.bitrate as CFNumber)
+    #if ORIEL_ENCODER_BENCHMARK
+    benchmarkUpdateStatus = bitrateStatus
+    #endif
     guard bitrateStatus == noErr else { return false }
     self.profile = profile
     return true
@@ -354,19 +404,58 @@ final class VideoEncoder {
     let started = VideoStatistics.now()
     frameIndex += 1
     let duration = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
-    let status = VTCompressionSessionEncodeFrame(
-      session, imageBuffer: buffer, presentationTimeStamp: pts, duration: duration,
-      frameProperties: nil, infoFlagsOut: nil
-    ) { [weak self] status, flags, sample in
-      guard let self, status == noErr, let sample else { return }
+    let finish: VTCompressionOutputHandler = { [weak self] status, flags, sample in
+      #if ORIEL_ENCODER_BENCHMARK
+      let completedNS = VideoStatistics.now()
+      #endif
+      guard let self, status == noErr, let sample else {
+        #if ORIEL_ENCODER_BENCHMARK
+        self?.benchmarkOutput?(BenchmarkOutput(
+          submitted: pts, returned: sample.map(CMSampleBufferGetPresentationTimeStamp),
+          status: status, flags: flags, millis: nil, completedNS: completedNS,
+          hasVCL: false, keyframe: false, payloadBytes: 0))
+        #endif
+        return
+      }
       _ = flags
       let millis = VideoStatistics.seconds(from: started, to: VideoStatistics.now()) * 1000
-      guard let data = HEVCBitstream.annexB(sample), !data.isEmpty else { return }
+      guard let data = HEVCBitstream.annexB(sample), !data.isEmpty else {
+        #if ORIEL_ENCODER_BENCHMARK
+        self.benchmarkOutput?(BenchmarkOutput(
+          submitted: pts, returned: CMSampleBufferGetPresentationTimeStamp(sample),
+          status: status, flags: flags, millis: millis, completedNS: completedNS,
+          hasVCL: false, keyframe: false, payloadBytes: 0))
+        #endif
+        return
+      }
       let keyframe = HEVCBitstream.picture(data).keyframe
+      #if ORIEL_ENCODER_BENCHMARK
+      if let benchmarkOutput = self.benchmarkOutput {
+        let hasVCL = HEVCBitstream.nalUnits(data).contains {
+          guard $0.count >= 2, let first = $0.first else { return false }
+          return ((first >> 1) & 0x3f) <= 31
+        }
+        benchmarkOutput(BenchmarkOutput(
+          submitted: pts, returned: CMSampleBufferGetPresentationTimeStamp(sample),
+          status: status, flags: flags, millis: millis, completedNS: completedNS,
+          hasVCL: hasVCL, keyframe: keyframe, payloadBytes: data.count))
+      }
+      #endif
       let micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
       self.onEncoded(millis, data.count)
       self.send(data, keyframe, micros)
     }
+    #if ORIEL_ENCODER_BENCHMARK
+    var info = VTEncodeInfoFlags()
+    let status = VTCompressionSessionEncodeFrame(
+      session, imageBuffer: buffer, presentationTimeStamp: pts, duration: duration,
+      frameProperties: nil, infoFlagsOut: &info, outputHandler: finish)
+    benchmarkSubmitStatus?(pts, status, info)
+    #else
+    let status = VTCompressionSessionEncodeFrame(
+      session, imageBuffer: buffer, presentationTimeStamp: pts, duration: duration,
+      frameProperties: nil, infoFlagsOut: nil, outputHandler: finish)
+    #endif
     if status != noErr {
       // A dropped encode is recovered by the next keyframe one second later.
     }
@@ -374,7 +463,11 @@ final class VideoEncoder {
 
   func invalidate() {
     if let session {
+      #if ORIEL_ENCODER_BENCHMARK
+      benchmarkDrainStatus = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+      #else
       VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+      #endif
       VTCompressionSessionInvalidate(session)
     }
     session = nil
@@ -397,6 +490,9 @@ final class VideoEncoder {
       encoderSpecification: specification as CFDictionary,
       imageBufferAttributes: attributes as CFDictionary, compressedDataAllocator: nil,
       outputCallback: nil, refcon: nil, compressionSessionOut: &session)
+    #if ORIEL_ENCODER_BENCHMARK
+    benchmarkCreateStatus = status
+    #endif
     guard status == noErr, let session else { return }
     set(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
     set(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
@@ -405,11 +501,20 @@ final class VideoEncoder {
     set(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, profile.fps as CFNumber)
     set(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 1 as CFNumber)
     set(session, kVTCompressionPropertyKey_AverageBitRate, profile.bitrate as CFNumber)
+    #if ORIEL_ENCODER_BENCHMARK
+    benchmarkPrepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
+    #else
     VTCompressionSessionPrepareToEncodeFrames(session)
+    #endif
     self.session = session
   }
 
   private func set(_ session: VTCompressionSession, _ key: CFString, _ value: CFTypeRef?) {
+    #if ORIEL_ENCODER_BENCHMARK
+    let status = VTSessionSetProperty(session, key: key, value: value)
+    benchmarkCreateProperties.append((key as String, status))
+    #else
     VTSessionSetProperty(session, key: key, value: value)
+    #endif
   }
 }
