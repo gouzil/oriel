@@ -42,8 +42,8 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     window.titlebarAppearsTransparent = false
     window.contentMinSize = NSSize(width: 360, height: 260)
     window.contentView = makeContent()
-    decoder.onFrame = { [weak self] image, pts, _ in
-      self?.present(image, pts: pts)
+    decoder.onFrame = { [weak self] image, pts, _, epoch in
+      self?.present(image, pts: pts, epoch: epoch)
     }
   }
 
@@ -80,10 +80,12 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
 
   // MARK: - Presentation
 
-  private func present(_ image: CVImageBuffer, pts: CMTime) {
+  private func present(_ image: CVImageBuffer, pts: CMTime, epoch: UInt64) {
     guard let sample = sampleBuffer(image, pts: pts) else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self, !self.closed, self.canPresent?() == true else { return }
+      // Main owns session replacement and presentation; there is no queue hop here.
+      guard self.decoder.canPresent(epoch) else { return }
       self.surface.enqueue(sample)
       let now = VideoStatistics.now()
       if self.measurements.recordEnqueue(at: now) {

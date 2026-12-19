@@ -44,6 +44,8 @@ echo "Built build/Oriel.app"
 
 if [[ ${1:-} == --test ]]; then
     "${compiler[@]}" "${common[@]}" apps/Oriel/Tests/AccessChecks.swift -o build/access-checks
+    "${compiler[@]}" "${common[@]}" -D ORIEL_ENCODER_BENCHMARK -D ORIEL_DECODER_CHECKS \
+        apps/Oriel/Tests/DecoderChecks.swift -o build/decoder-checks
     xcrun swiftc -swift-version 5 -parse-as-library "$src/CoreBridge/VideoMetrics.swift" \
         apps/Oriel/Tests/VideoMetricsChecks.swift -o build/video-metrics-checks
     xcrun swiftc -swift-version 5 -parse-as-library "$src/Sharing/VideoQualityQueue.swift" \

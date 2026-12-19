@@ -112,3 +112,10 @@ python3 scripts/check-pairing.py --bonjour
 ```bash
 sandbox-exec -p '(version 1) (allow default) (deny network-outbound (remote ip "*:*")) (allow network-outbound (remote ip "localhost:*"))' python3 scripts/check-pairing.py --bonjour
 ```
+
+### 接收端解码回归（无需配对）
+
+运行 `scripts/build-app.sh --test` 后执行 `build/decoder-checks`。检查用本机
+VideoToolbox 编码的 1080p 合成画面；需要支持 HEVC 硬编码的 Mac。原生对照走真实
+解码；状态机用普通错误回调验证同格式关键帧恢复，并验证换格式后拒绝排队的旧回调。
+测试不运行窗口、不读取屏幕、不联网，不验证已进入显示层的帧或肉眼可见画面。

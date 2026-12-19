@@ -132,25 +132,50 @@ enum HEVCBitstream {
   }
 }
 
-/// Decodes received pictures and reports decode-complete timing. Only the Rust
-/// datagram reader thread calls `decode`, so the session needs no lock.
+/// Session lifecycle and frame submission run on the main queue, as does
+/// final presentation. VideoToolbox callbacks may update recovery state
+/// from another thread; never hold the state lock across VT or the sink.
 final class VideoDecoder {
+  private let lock = NSLock()
   private var session: VTDecompressionSession?
   private var format: CMVideoFormatDescription?
-  private var failed = false
-  var onFrame: ((CVImageBuffer, CMTime, ReceivedFrame) -> Void)?
+  private var generation: UInt64 = 0
+  private var nextSubmission: UInt64 = 0
+  private var latestFailure: UInt64 = 0
+  private var latestDecodedKey: UInt64 = 0
+  var onFrame: ((CVImageBuffer, CMTime, ReceivedFrame, UInt64) -> Void)?
 
   func decode(_ frame: ReceivedFrame) {
+    dispatchPrecondition(condition: .onQueue(.main))
     let picture = HEVCBitstream.picture(frame.bytes)
-    if let next = HEVCBitstream.formatDescription(picture.parameterSets),
-      format.map({ CFEqual($0, next) }) != true
-    {
-      format = next
-      session = makeSession(next)
-      failed = false
+    let next = HEVCBitstream.formatDescription(picture.parameterSets)
+    let (initialGeneration, changed) = lock.withLock {
+      (generation, next.map { next in format.map { CFEqual($0, next) } != true } ?? false)
     }
-    guard let format, let session, !picture.nals.isEmpty else { return }
-    if failed && !picture.keyframe { return }
+    if changed, let next {
+      let replacement = makeSession(next)
+      let (installed, oldSession) = lock.withLock { () -> (Bool, VTDecompressionSession?) in
+        guard generation == initialGeneration else { return (false, nil) }
+        let oldSession = session
+        session = replacement
+        format = next
+        advanceGeneration()
+        return (true, oldSession)
+      }
+      if let oldSession { VTDecompressionSessionInvalidate(oldSession) }
+      if !installed {
+        if let replacement { VTDecompressionSessionInvalidate(replacement) }
+        return
+      }
+    }
+    guard !picture.nals.isEmpty else { return }
+    let expectedGeneration = changed ? initialGeneration &+ 1 : initialGeneration
+    guard let (format, session, ordinal) = lock.withLock({ () -> (CMVideoFormatDescription, VTDecompressionSession, UInt64)? in
+      guard generation == expectedGeneration, let format, let session,
+            picture.keyframe || latestFailure <= latestDecodedKey else { return nil }
+      nextSubmission += 1
+      return (format, session, nextSubmission)
+    }) else { return }
     var block: CMBlockBuffer?
     let payload = HEVCBitstream.lengthPrefixed(picture.nals)
     guard
@@ -177,23 +202,68 @@ final class VideoDecoder {
         sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil,
         sampleBufferOut: &sample) == noErr, let sample
     else { return }
-    let status = VTDecompressionSessionDecodeFrame(
-      session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression],
-      infoFlagsOut: nil
+    let keyframe = picture.keyframe
+    #if ORIEL_DECODER_CHECKS
+    let submit = decodeFrameForChecks
+    #else
+    let submit: (
+      VTDecompressionSession, CMSampleBuffer, VTDecodeFrameFlags,
+      UnsafeMutablePointer<VTDecodeInfoFlags>?,
+      @escaping (OSStatus, VTDecodeInfoFlags, CVImageBuffer?, CMTime, CMTime) -> Void
+    ) -> OSStatus = { session, sample, flags, info, callback in
+      VTDecompressionSessionDecodeFrame(
+        session, sampleBuffer: sample, flags: flags, infoFlagsOut: info, outputHandler: callback)
+    }
+    #endif
+    let status = submit(
+      session, sample, [._EnableAsynchronousDecompression], nil
     ) { [weak self] status, _, image, pts, _ in
+      guard let self else { return }
       guard status == noErr, let image else {
-        if status != noErr { self?.failed = true }
+        if status != noErr { self.noteFailure(generation: expectedGeneration, ordinal: ordinal) }
         return
       }
-      self?.onFrame?(image, pts, frame)
+      let current = self.lock.withLock {
+        guard self.generation == expectedGeneration else { return false }
+        if keyframe { self.latestDecodedKey = max(self.latestDecodedKey, ordinal) }
+        return true
+      }
+      if current { self.onFrame?(image, pts, frame, expectedGeneration) }
     }
-    if status != noErr { failed = true }
+    if status != noErr { noteFailure(generation: expectedGeneration, ordinal: ordinal) }
+  }
+
+  private func noteFailure(generation expected: UInt64, ordinal: UInt64) {
+    lock.withLock {
+      guard generation == expected else { return }
+      latestFailure = max(latestFailure, ordinal)
+    }
+  }
+
+  // Caller holds lock.
+  private func advanceGeneration() {
+    generation &+= 1
+    nextSubmission = 0
+    latestFailure = 0
+    latestDecodedKey = 0
+  }
+
+  // The caller must commit the sample in the same main-queue turn.
+  func canPresent(_ epoch: UInt64) -> Bool {
+    dispatchPrecondition(condition: .onQueue(.main))
+    return lock.withLock { generation == epoch }
   }
 
   func invalidate() {
-    if let session { VTDecompressionSessionInvalidate(session) }
-    session = nil
-    format = nil
+    dispatchPrecondition(condition: .onQueue(.main))
+    let oldSession = lock.withLock {
+      let oldSession = session
+      session = nil
+      format = nil
+      advanceGeneration()
+      return oldSession
+    }
+    if let oldSession { VTDecompressionSessionInvalidate(oldSession) }
   }
 
   private func makeSession(_ format: CMVideoFormatDescription) -> VTDecompressionSession? {
