@@ -1,0 +1,113 @@
+# Oriel
+
+在同一局域网内，把另一台 Mac 上获准共享的**单个窗口**以原生窗口的形式显示在本机——不共享整个桌面，也看不到桌面上的其它内容。接收端从菜单栏的窗口选择器点选即可观看；源机在连接期间逐窗授予或撤回观看与控制的许可。
+
+![窗口选择器（Apps）](docs/images/oriel-apps.png) ![窗口选择器（Recent）](docs/images/oriel-recent.png)
+
+*上图为原生窗口选择器的开发预览，使用的是内置示例数据（非双机串流实拍）。Apps 按来源 Mac 分组浏览可观看的窗口；Recent 列出本次运行中最近选择过的窗口，方便再次打开。*
+
+## 快速开始
+
+### 准备
+
+- 两台 Mac 位于同一局域网，系统为 **macOS 14 或更高版本**；
+- 配对、静态预览与窗口选择器都只要求 macOS 14；
+- **连续画面**（实时视频）需要两端都使用支持作用域视频的版本并运行 **macOS 14.2 或更高版本**；较旧的应用或系统仍可配对和查看已授权的静态预览，但不会协商连续画面。
+
+构建需要带 macOS SDK 的 Xcode Command Line Tools，以及 Rust 和 Cargo。脚本按本机架构生成 App，默认使用临时签名，也可用 `CODE_SIGN_IDENTITY` 指定签名身份。
+
+```bash
+PROFILE=release scripts/build-app.sh
+open build/Oriel.app
+```
+
+### 第一次看见共享窗口
+
+1. 在两台 Mac 上打开 Oriel。系统询问本地网络权限时两台都允许。
+2. 菜单栏点 Oriel 图标 →「局域网设备」，在「附近的 Mac」找到对方并「请求配对」。两台 Mac 当面核对一致的三组配对码，接收机点「配对码一致」，源机点「批准接收设备」。
+3. 在源机需要共享窗口时，点「打开屏幕录制设置」，由系统询问并提供屏幕录制权限；授权后源机面板才会列出可共享的窗口。仅作为接收机观看看窗口时**不需要**屏幕录制权限。
+4. 源机在面板中为想要共享的窗口打开「允许查看」开关。窗口下方的状态显示「只读」；控制权默认不授予。
+5. 接收机再次点菜单栏 Oriel 图标，在 **Apps** 中点该窗口的一行。接收端**立即**打开一个原生窗口，窗口内状态行先显示「连接中…」，首帧解出后再按画面尺寸呈现并置于前台；状态行显示来源、只读状态和点选至首帧**入队**的指标（入队指送入原生呈现队列，不等于画面实际显示）。
+
+观看期间，源机面板会显示「<设备名> 正在观看」、画面档位、停止共享按钮，以及本机编码侧的帧率、HEVC 载荷码率和编码回调时延 p50。停止共享或撤权后，两端都会停止发送并关闭接收窗。
+
+**键鼠控制和改窗（输入转发）尚未接入**：通过 Oriel 观看的窗口目前是只读的。
+
+## 功能
+
+- **局域网发现与当面配对**：通过 Bonjour（`_oriel._udp.local.`）发现设备，双端当面核对由当次 TLS 1.3 会话导出的配对码后建立双向认证的加密直连。
+- **按窗口授权**：源机只发送「许可 ∩ 当前可见窗口」的画面；可逐窗授予或撤回观看与控制，也可以随时撤销对设备的信任。
+- **原生窗口选择器**：菜单栏 Apps / Recent 两种浏览方式、按来源 Mac 分组与字母色标、搜索、最近窗口记录。
+- **单窗口连续画面**：ScreenCaptureKit 单窗口采集 → VideoToolbox HEVC 实时编码 → 32 字节帧头分片 → QUIC datagram 经同一加密连接送达 → 接收端保留最新一帧、重组解码并以原生窗口呈现。
+- **静态预览**：在双方未协商连续画面时，可请求获准窗口的 JPEG 预览。
+- **会话隔离基线**：源会话身份包含系统启动会话 UUID、源进程及其启动时间、系统窗口 ID；每次授权快照变更都会使旧预览失效，源机每 250 毫秒复核系统权限变化。
+
+## 架构
+
+```
+apps/Oriel        SwiftUI 应用：菜单栏、设备与配对视图、窗口选择器、源机面板、接收端窗口
+crates/oriel-core Rust 核心：QUIC（quinn）+ TLS 1.3 双向认证、TLV 可靠控制流、
+                  QUIC datagram 视频收发，经 UniFFI 生成 Swift 绑定
+docs/             任务进度与画质验收证据
+scripts/          构建、配对回归、选择器预览、编码器基准
+experiments/      Fixed 单窗口生命周期与焦点投递实验样机
+```
+
+- **控制通道**：一次双向认证的 QUIC 连接承载可靠的 TLV 控制流（握手、配对、授权快照、预览请求）。
+- **视频通道**：编码帧带 32 字节帧头（观看编号、帧序号、分片序号、帧长、发送时刻）切成 QUIC datagram 发送。接收端只保留最新一帧，未收齐或被新帧取代的旧帧直接丢弃并分别计数。
+- **身份与信任**：两台 Mac 分别在钥匙串保存本机身份、对端 SHA-256 公钥指纹、授权方向和按设备划分的观看许可。配对后的每次连接都验证 TLS 私钥持有证明与已保存的指纹。
+
+## 安全与隐私
+
+- 配对码在每次会话中当场导出并当面核对；客户端会校验对端公钥指纹，设备换钥后需重新建立信任。
+- 观看许可绑定系统启动会话、源进程及其启动时间、系统窗口 ID；仅在连接的当前会话内有效的控制许可需要逐窗批准。
+- 详细授权边界见 [apps/Oriel/README.md](apps/Oriel/README.md) 的「授权边界」一节。
+
+## 测试
+
+Rust 核心单测与 Swift 独立检查不采集屏幕、不启动串流，可在本机直接运行：
+
+```bash
+cargo test --locked --manifest-path crates/oriel-core/Cargo.toml
+scripts/build-app.sh --test
+build/video-metrics-checks
+build/video-quality-checks
+```
+
+涉及钥匙串或本地配对回归的检查在专用测试环境中单独运行：
+
+```bash
+build/access-checks --check-keychain
+python3 scripts/check-pairing.py
+python3 scripts/check-pairing.py --bonjour
+```
+
+- `build/decoder-checks`：接收端解码状态机回归（1080p 合成画面，需 HEVC 硬编码能力的 Mac）。
+- `scripts/encoder-benchmark/`：可重复的 1080p HEVC 编码器基准。它测量的是**编码器本身**的吞吐与长稳，不是端到端串流或可见帧率；结果不能当作产品化性能承诺。方法与实测数据见 [docs/oriel-quality-validation.md](docs/oriel-quality-validation.md)。
+- 画质实测矩阵（15 / 30 / 60 / 自动档、点选至首帧入队时延、双机截图）的验收步骤与「已实测 / 待实测」状态见上文的画质验收文档。
+
+单机评审窗口选择器可运行 `scripts/preview-picker.sh`（使用内置示例数据的独立预览应用），并可离线导出本文开头的两张截图：
+
+```bash
+scripts/preview-picker.sh --build
+scripts/preview-picker.sh --render build/picker-images
+```
+
+## 项目结构
+
+```
+apps/Oriel/             应用源码与测试（菜单栏、配对、选择器、观看、源机面板）
+crates/oriel-core/      Rust 核心（QUIC/TLS、视频收发、UniFFI 绑定）
+docs/                   oriel-tasks.md（任务与进度）、oriel-quality-validation.md（画质验收与证据）
+experiments/fixed-window/   Fixed 单窗口生命周期与焦点投递实验
+scripts/                构建、回归与基准脚本
+```
+
+## 状态与路线图
+
+- ✅ 已合并：局域网发现、当面配对与授权（PR #1）；原生窗口选择器（PR #2）；Fixed 窗口生命周期与焦点验证（PR #3）；单窗口连续画面（PR #4）。
+- ⏳ 单窗口画面已实现，**两台物理 Mac 的画质实测（60 / 30 / 15 / 自动档、点选至首帧入队时延）尚未进行（待实测）**。
+- ⛔ 窗口控制与断线恢复（键鼠输入、改窗转发、断线重连）尚未接入。
+- ⛔ 多窗口与弱网优化（多路并发、编码器配额、FEC）尚未开始。
+
+任务级进度见 [docs/oriel-tasks.md](docs/oriel-tasks.md)（2026-12-15 的快照，合并或验收完成后需手动同步更新），实时状态以 Git 历史与本文件「状态与路线图」一节为准；画质验收与基准证据以 [docs/oriel-quality-validation.md](docs/oriel-quality-validation.md) 为准；应用级运行与验收说明见 [apps/Oriel/README.md](apps/Oriel/README.md)。
