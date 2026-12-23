@@ -24,6 +24,7 @@ enum MessageKind: UInt8 {
   // Lossy picture negotiation. Frames themselves travel as QUIC datagrams.
   case videoStart = 0x70
   case videoStop, videoStarted
+  case controlStatus = 0x74
 }
 
 enum Purpose: String, Codable { case pair, resume }
@@ -36,6 +37,7 @@ struct SessionFeatures: OptionSet, Codable {
   // The legacy bit stays reserved. Compatible older peers retain pairing and
   // JPEG previews, while continuous video requires scoped control and frames.
   static let scopedWindowVideo = Self(rawValue: 1 << 11)
+  static let windowControl = Self(rawValue: 1 << 12)
   static var supported: Self {
     if #available(macOS 14.2, *) { return available(canExcludeChildWindows: true) }
     return available(canExcludeChildWindows: false)
@@ -43,7 +45,7 @@ struct SessionFeatures: OptionSet, Codable {
 
   static func available(canExcludeChildWindows: Bool) -> Self {
     var features: Self = [.jpegPreview, .controlRequests]
-    if canExcludeChildWindows { features.insert(.scopedWindowVideo) }
+    if canExcludeChildWindows { features.formUnion([.scopedWindowVideo, .windowControl]) }
     return features
   }
 }
@@ -105,6 +107,7 @@ struct AccessSnapshot: Codable, Equatable {
   let permissions: Permissions
   let windows: [SharedWindow]
   var revision: UInt64
+  var inventoryReady: Bool? = nil
 
   // Older sources can include password managers in their granted-window list.
   var viewableWindows: [SharedWindow] {
@@ -141,6 +144,7 @@ struct ScopedVideoStatus: Codable, Equatable {
 struct ScopedVideoStop: Codable, Equatable {
   let id: String
   let stream: UInt64
+  var reason: String? = nil
 }
 
 enum OperationResult: String, Codable {

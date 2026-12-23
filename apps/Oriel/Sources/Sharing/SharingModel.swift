@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 enum Phase: Equatable {
-  case idle, connecting, hello, comparing, matched, canApprove, offered, committing, paired, closing
+  case idle, connecting, hello, comparing, matched, canApprove, offered, committing, paired, closing, reconnecting
   case hosting, viewing
 }
 
@@ -31,6 +31,7 @@ final class SharingModel: ObservableObject {
   @Published private(set) var watchingTitle: String?
   @Published private(set) var viewerStats: VideoMetrics?
   @Published private(set) var viewerProblem: String?
+  @Published private(set) var controlStatus: WindowControlResult?
   @Published var quality = VideoQuality.auto {
     didSet { host?.setVideoQuality(quality) }
   }
@@ -45,6 +46,19 @@ final class SharingModel: ObservableObject {
   private var nextStream: UInt64 = 0
   private var pendingKeyframe: ReceivedFrame?
   private var videoDeadline: Task<Void, Never>?
+  private var nextControlSequence: UInt64 = 0
+  private struct ReconnectContext {
+    let target: DiscoveredMac
+    let windowID: String?
+    let windowTitle: String?
+  }
+  private var reconnectContext: ReconnectContext?
+  private var reconnectTask: Task<Void, Never>?
+  private var reconnectStableTask: Task<Void, Never>?
+  private var reconnectBackoff = ReconnectBackoff()
+  private var reconnectAwaitingAccess = false
+  private var reconnectPeerPin: String?
+  private(set) var connectionCount = 0
 
   var isWatching: Bool { watchingTitle != nil }
   var watchingWindow: String? { watchingID }
@@ -75,7 +89,8 @@ final class SharingModel: ObservableObject {
       do {
         while self.transport === transport {
           let incoming = try await transport.accept()
-          guard self.transport === transport, phase == .idle else {
+          guard self.transport === transport,
+            phase == .idle || (phase == .reconnecting && side == .source) else {
             incoming.close()
             continue
           }
@@ -130,19 +145,24 @@ final class SharingModel: ObservableObject {
   }
 
   private func attach(_ link: ControlChannel) {
+    connectionCount += 1
     channel = link
     videoLink = UUID()
     videoScope.replaceConnection(videoLink)
     nextStream = 0
     phase = .hello
     armDeadline(seconds: 8)
+    startReceiveLoop(link)
+  }
+
+  private func startReceiveLoop(_ link: ControlChannel) {
     Task {
       do {
         while channel === link {
           let (raw, body) = try await link.receive()
           guard channel === link else { return }
           if let kind = MessageKind(rawValue: raw) {
-            do { try receive(kind, body, from: link) } catch {
+            do { try await receive(kind, body, from: link) } catch {
               reset(error.localizedDescription)
               return
             }
@@ -150,6 +170,31 @@ final class SharingModel: ObservableObject {
         }
       } catch {
         guard channel === link else { return }
+        if phase == .closing {
+          reset(notice)
+          return
+        }
+        if side == .viewer, phase == .viewing || phase == .hello {
+          if reconnectContext == nil {
+            beginViewerReconnect()
+          } else {
+            channel?.stopVideo()
+            channel?.close()
+            channel = nil
+            receiverStarted = false
+            pendingKeyframe = nil
+            videoScope.replaceConnection(nil)
+            phase = .reconnecting
+            notice = "连接中断，正在重连…"
+            viewerWindow?.beginReconnecting()
+            ensureReconnectLoop()
+          }
+          return
+        }
+        if side == .source, phase == .hosting {
+          beginSourceReconnect(link.peerPin)
+          return
+        }
         let resume = phase == .paired && side == .viewer ? target : nil
         let message = phase == .closing ? notice : phase == .paired ? "配对已完成" : "连接已断开"
         reset(message)
@@ -164,6 +209,14 @@ final class SharingModel: ObservableObject {
     deadline = Task {
       do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
       guard current == attempt else { return }
+      if reconnectContext != nil {
+        guard phase != .viewing else { return }
+        channel?.close()
+        channel = nil
+        phase = .reconnecting
+        ensureReconnectLoop()
+        return
+      }
       if phase == .closing || phase == .paired { reset(notice) } else { end(.expired) }
     }
   }
@@ -171,6 +224,14 @@ final class SharingModel: ObservableObject {
   private func reset(_ message: String) {
     attempt = UUID()
     deadline?.cancel()
+    reconnectTask?.cancel()
+    reconnectTask = nil
+    reconnectStableTask?.cancel()
+    reconnectStableTask = nil
+    reconnectContext = nil
+    reconnectAwaitingAccess = false
+    reconnectBackoff.reset()
+    reconnectPeerPin = nil
     host?.stop()
     host = nil
     retireViewer(notifySource: false)
@@ -182,6 +243,8 @@ final class SharingModel: ObservableObject {
     preview = nil
     requestedPreview = nil
     operationResult = nil
+    controlStatus = nil
+    nextControlSequence = 0
     features = []
     channel?.close()
     channel = nil
@@ -193,7 +256,7 @@ final class SharingModel: ObservableObject {
     phase = .idle
   }
 
-  private func receive(_ kind: MessageKind, _ body: Data, from link: ControlChannel) throws {
+  private func receive(_ kind: MessageKind, _ body: Data, from link: ControlChannel) async throws {
     let decoder = JSONDecoder()
     if kind == .end {
       let reason = try decoder.decode(EndReason.self, from: body)
@@ -228,6 +291,7 @@ final class SharingModel: ObservableObject {
         compare()
       } else {
         deadline?.cancel()
+        reconnectPeerPin = nil
         let session = SourceSession(
           channel: link, features: features, store: store, source: windowSource
         ) { [weak self] error in
@@ -251,6 +315,9 @@ final class SharingModel: ObservableObject {
         deadline?.cancel()
         phase = .viewing
         startReceiving()
+        if reconnectContext != nil {
+          reconnectAwaitingAccess = true
+        }
       }
     case (.source, .comparing, .matched):
       phase = .canApprove
@@ -271,9 +338,10 @@ final class SharingModel: ObservableObject {
       armDeadline(seconds: 5)
     case (.source, .paired, .receipt):
       reset("配对已完成")
-    case (.source, .hosting, .previewRequest), (.source, .hosting, .controlRequest),
-      (.source, .hosting, .input), (.source, .hosting, .resize):
+    case (.source, .hosting, .previewRequest), (.source, .hosting, .controlRequest):
       try host?.receive(kind, request: decoder.decode(WindowRequest.self, from: body))
+    case (.source, .hosting, .input), (.source, .hosting, .resize):
+      try await host?.receiveControl(kind, body: body)
     case (.source, .hosting, .videoStart):
       guard features.contains(.scopedWindowVideo) else { return }
       try host?.requestVideo(decoder.decode(ScopedVideoRequest.self, from: body))
@@ -300,7 +368,8 @@ final class SharingModel: ObservableObject {
       guard features.contains(.scopedWindowVideo) else { return }
       let stop = try decoder.decode(ScopedVideoStop.self, from: body)
       guard stop.id == watchingID, stop.stream == watchingStream else { return }
-      notice = "来源已停止共享"
+      notice = stop.reason ?? "来源已停止共享"
+      if let reason = stop.reason { viewerProblem = reason }
       retireViewer(notifySource: false)
     case (.viewer, .viewing, .access):
       let next = try decoder.decode(AccessSnapshot.self, from: body)
@@ -309,11 +378,40 @@ final class SharingModel: ObservableObject {
       requestedPreview = nil
       let grants = Set(next.viewableWindows.map(\.id))
       videoScope.replaceGrants(grants)
+      if reconnectAwaitingAccess {
+        access = next
+        if next.inventoryReady == false { return }
+        reconnectAwaitingAccess = false
+        if let context = reconnectContext, let windowID = context.windowID {
+          if features.contains(.scopedWindowVideo),
+            let entry = next.viewableWindows.first(where: { $0.id == windowID }) {
+            resumeReconnectViewer(entry.window)
+          } else {
+            failReconnectViewer("原窗口已更换或不再允许查看")
+          }
+        } else {
+          reconnectContext = nil
+          notice = ""
+          scheduleStableReset()
+          if let watchingID,
+            let item = next.viewableWindows.first(where: { $0.id == watchingID }) {
+            let authorized = item.control && features.contains(.windowControl)
+            viewerWindow?.updateControl(authorized: authorized, status: controlStatus)
+          }
+        }
+        return
+      }
       if let watchingID, !grants.contains(watchingID) {
         notice = "来源已停止共享"
         retireViewer(notifySource: false)
       }
       access = next
+      if let watchingID, let item = next.viewableWindows.first(where: { $0.id == watchingID }) {
+        let authorized = item.control && features.contains(.windowControl)
+        viewerWindow?.updateControl(authorized: authorized, status: controlStatus)
+        if authorized, viewerWindow?.isFocused == true { sendFocus(true) }
+        if !authorized { controlStatus = nil }
+      }
     case (.viewer, .viewing, .preview):
       let item = try decoder.decode(WindowPreview.self, from: body)
       if requestedPreview?.id == item.request.id,
@@ -325,7 +423,20 @@ final class SharingModel: ObservableObject {
         if item.image.isEmpty { notice = "此窗口暂时无法生成预览" }
       }
     case (.viewer, .viewing, .operationResult):
-      operationResult = try decoder.decode(OperationResult.self, from: body)
+      if features.contains(.windowControl),
+        let result = try? decoder.decode(WindowControlResult.self, from: body)
+      {
+        guard result.id == watchingID, result.revision == access?.revision else { return }
+        controlStatus = result
+        viewerWindow?.updateControl(authorized: currentControlAuthorized, status: result)
+      } else {
+        operationResult = try decoder.decode(OperationResult.self, from: body)
+      }
+    case (.viewer, .viewing, .controlStatus):
+      let result = try decoder.decode(WindowControlResult.self, from: body)
+      guard result.id == watchingID, result.revision == access?.revision else { return }
+      controlStatus = result
+      viewerWindow?.updateControl(authorized: currentControlAuthorized, status: result)
     default:
       throw SharingError.invalidMessage
     }
@@ -467,6 +578,8 @@ final class SharingModel: ObservableObject {
     guard phase == .viewing, self.channel === channel else { return }
     viewerProblem = nil
     viewerStats = nil
+    controlStatus = nil
+    nextControlSequence = 0
     nextStream += 1
     let stream = nextStream
     let connection = videoLink
@@ -477,27 +590,13 @@ final class SharingModel: ObservableObject {
     let viewer = ViewerWindow(
       peer: peerName, windowTitle: entry.window.windowTitle, pin: peerPin ?? "",
       selectedAt: selectedAt)
-    viewer.canPresent = { [weak self] in self?.canPresent(connection: connection, stream: stream) == true }
-    viewer.onFirstPicture = { [weak self] in
-      guard self?.canPresent(connection: connection, stream: stream) == true else { return }
-      self?.videoDeadline?.cancel()
-      self?.videoDeadline = nil
-    }
-    viewer.onStats = { [weak self] metrics in
-      DispatchQueue.main.async {
-        guard self?.canPresent(connection: connection, stream: stream) == true else { return }
-        self?.viewerStats = metrics
-      }
-    }
-    viewer.onClose = { [weak self] in
-      guard self?.videoLink == connection, self?.watchingStream == stream else { return }
-      self?.retireViewer(notifySource: true)
-    }
     viewerWindow = viewer
+    configureViewer(viewer, connection: connection, stream: stream)
     viewer.show()
     do {
       try channel.watchVideo(stream: stream)
       try channel.send(.videoStart, ScopedVideoRequest(id: id, revision: access.revision, stream: stream))
+      if viewer.isFocused { sendFocus(true) }
       videoDeadline = Task { [weak self] in
         do { try await Task.sleep(for: .seconds(8)) } catch { return }
         guard let self, self.videoLink == connection, self.watchingStream == stream else { return }
@@ -512,7 +611,259 @@ final class SharingModel: ObservableObject {
     }
   }
 
+  private func configureViewer(_ viewer: ViewerWindow, connection: UUID, stream: UInt64) {
+    viewer.canPresent = { [weak self] in self?.canPresent(connection: connection, stream: stream) == true }
+    viewer.onFirstPicture = { [weak self] in
+      guard self?.canPresent(connection: connection, stream: stream) == true else { return }
+      self?.videoDeadline?.cancel()
+      self?.videoDeadline = nil
+      self?.scheduleStableReset()
+    }
+    viewer.onStats = { [weak self] metrics in
+      DispatchQueue.main.async {
+        guard self?.canPresent(connection: connection, stream: stream) == true else { return }
+        self?.viewerStats = metrics
+      }
+    }
+    viewer.onGesture = { [weak self] action, start, end in
+      self?.sendControl(action, start: start, end: end)
+    }
+    viewer.onResize = { [weak self] size in
+      guard self?.viewerWindow?.isFocused == true else { return }
+      self?.sendControl(.resize, width: Double(size.width), height: Double(size.height))
+    }
+    viewer.onFocus = { [weak self] focused in self?.sendFocus(focused) }
+    viewer.onRetryReconnect = { [weak self] in self?.retryReconnectNow() }
+    viewer.onEndReconnect = { [weak self] in self?.endReconnect() }
+    viewer.updateControl(authorized: currentControlAuthorized, status: controlStatus)
+    viewer.onClose = { [weak self] in
+      guard self?.videoLink == connection, self?.watchingStream == stream else { return }
+      self?.retireViewer(notifySource: true)
+    }
+  }
+
   func stopWatching() { retireViewer(notifySource: true) }
+
+  private func beginViewerReconnect() {
+    guard side == .viewer, let target else {
+      reset("连接已断开")
+      return
+    }
+    reconnectContext = ReconnectContext(
+      target: target, windowID: watchingID, windowTitle: watchingTitle)
+    reconnectAwaitingAccess = false
+    reconnectBackoff.reset()
+    reconnectStableTask?.cancel()
+    reconnectStableTask = nil
+    videoDeadline?.cancel()
+    videoDeadline = nil
+    channel?.stopVideo()
+    channel?.close()
+    channel = nil
+    receiverStarted = false
+    pendingKeyframe = nil
+    videoScope.replaceConnection(nil)
+    watchingStream = nil
+    access = nil
+    features = []
+    controlStatus = nil
+    operationResult = nil
+    viewerProblem = nil
+    viewerStats = nil
+    notice = "连接中断，正在重连…"
+    phase = .reconnecting
+    viewerWindow?.beginReconnecting()
+    ensureReconnectLoop()
+  }
+
+  private func beginSourceReconnect(_ pin: String) {
+    deadline?.cancel()
+    reconnectPeerPin = pin
+    host?.stop()
+    host = nil
+    access = nil
+    preview = nil
+    requestedPreview = nil
+    operationResult = nil
+    controlStatus = nil
+    channel?.stopVideo()
+    channel?.close()
+    channel = nil
+    receiverStarted = false
+    features = []
+    purpose = nil
+    target = nil
+    notice = "连接中断 · 等待接收端重连"
+    phase = .reconnecting
+  }
+
+  private func ensureReconnectLoop() {
+    guard reconnectTask == nil, reconnectContext != nil else { return }
+    reconnectTask = Task { [weak self] in
+      await self?.runReconnectLoop()
+    }
+  }
+
+  private func runReconnectLoop() async {
+    while !Task.isCancelled {
+      guard let context = reconnectContext, let transport else {
+        reconnectTask = nil
+        return
+      }
+      do {
+        let link = try await transport.connect(to: context.target)
+        guard link.peerPin == context.target.id else {
+          link.close()
+          throw SharingError.invalidMessage
+        }
+        guard !Task.isCancelled, reconnectContext != nil else {
+          link.close()
+          reconnectTask = nil
+          return
+        }
+        attachReconnect(link)
+        purpose = .resume
+        try link.send(
+          .hello,
+          Hello(name: name, purpose: .resume, features: .supported))
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !Task.isCancelled, reconnectContext != nil, phase == .hello,
+          ContinuousClock.now < deadline {
+          try? await Task.sleep(for: .milliseconds(100))
+        }
+        if phase == .viewing {
+          reconnectTask = nil
+          return
+        }
+      } catch {
+        guard reconnectContext != nil else {
+          reconnectTask = nil
+          return
+        }
+      }
+      if Task.isCancelled { break }
+      let delay = reconnectBackoff.next()
+      do {
+        try await Task.sleep(for: .milliseconds(delay))
+      } catch {
+        break
+      }
+    }
+    reconnectTask = nil
+  }
+
+  private func attachReconnect(_ link: ControlChannel) {
+    connectionCount += 1
+    deadline?.cancel()
+    channel?.close()
+    channel = link
+    videoLink = UUID()
+    videoScope.replaceConnection(videoLink)
+    nextStream = 0
+    nextControlSequence = 0
+    features = []
+    access = nil
+    controlStatus = nil
+    reconnectAwaitingAccess = false
+    phase = .hello
+    armDeadline(seconds: 8)
+    startReceiveLoop(link)
+  }
+
+  private func resumeReconnectViewer(_ entry: WindowEntry) {
+    guard let viewer = viewerWindow, let channel, let access, nextStream < UInt64.max else {
+      failReconnectViewer("无法恢复原窗口")
+      return
+    }
+    let selectedAt = VideoStatistics.now()
+    nextStream += 1
+    let stream = nextStream
+    let connection = videoLink
+    guard videoScope.begin(window: entry.id, stream: stream) else {
+      failReconnectViewer("无法恢复原窗口授权")
+      return
+    }
+    reconnectAwaitingAccess = false
+    reconnectContext = nil
+    viewerProblem = nil
+    viewerStats = nil
+    controlStatus = nil
+    nextControlSequence = 0
+    watchingStream = stream
+    watchingID = entry.id
+    watchingTitle = "\(entry.application) · \(entry.windowTitle)"
+    viewer.prepareForReconnect(selectedAt: selectedAt)
+    configureViewer(viewer, connection: connection, stream: stream)
+    do {
+      try channel.watchVideo(stream: stream)
+      try channel.send(
+        .videoStart,
+        ScopedVideoRequest(id: entry.id, revision: access.revision, stream: stream))
+      if viewer.isFocused { sendFocus(true) }
+      videoDeadline?.cancel()
+      videoDeadline = Task { [weak self] in
+        do { try await Task.sleep(for: .seconds(8)) } catch { return }
+        guard let self, self.videoLink == connection, self.watchingStream == stream else { return }
+        self.beginViewerReconnect()
+      }
+    } catch {
+      beginViewerReconnect()
+    }
+  }
+
+  private func failReconnectViewer(_ message: String) {
+    reconnectTask?.cancel()
+    reconnectTask = nil
+    reconnectStableTask?.cancel()
+    reconnectStableTask = nil
+    reconnectContext = nil
+    reconnectAwaitingAccess = false
+    reconnectBackoff.reset()
+    notice = message
+    viewerProblem = message
+    retireViewer(notifySource: false)
+    if channel == nil {
+      reset(message)
+    } else {
+      phase = .viewing
+    }
+  }
+
+  private func scheduleStableReset() {
+    reconnectStableTask?.cancel()
+    reconnectStableTask = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(5)) } catch { return }
+      guard let self, self.phase == .viewing, self.reconnectContext == nil else { return }
+      self.reconnectBackoff.reset()
+    }
+  }
+
+  func retryReconnectNow() {
+    guard side == .viewer, reconnectContext != nil else { return }
+    reconnectTask?.cancel()
+    reconnectTask = nil
+    reconnectBackoff.reset()
+    channel?.close()
+    channel = nil
+    phase = .reconnecting
+    notice = "正在立即重连…"
+    viewerWindow?.beginReconnecting()
+    ensureReconnectLoop()
+  }
+
+  func endReconnect() {
+    let wasSource = side == .source
+    if wasSource, let pin = reconnectPeerPin {
+      try? store.restrict { $0[pin]?.allowedWindows.removeAll() }
+    }
+    reset(wasSource ? "已停止共享" : "已结束重连")
+  }
+
+  #if ORIEL_TESTING
+  func dropLinkForTesting() {
+    channel?.close()
+  }
+  #endif
 
   private func retireViewer(notifySource: Bool) {
     videoDeadline?.cancel()
@@ -529,6 +880,7 @@ final class SharingModel: ObservableObject {
     watchingTitle = nil
     pendingKeyframe = nil
     viewerStats = nil
+    controlStatus = nil
     if let viewer = viewerWindow {
       viewerWindow = nil
       viewer.onClose = nil
@@ -555,5 +907,39 @@ final class SharingModel: ObservableObject {
       requestedPreview = request
     }
     do { try channel?.send(kind, request) } catch { reset(error.localizedDescription) }
+  }
+
+  private var currentControlAuthorized: Bool {
+    guard phase == .viewing, features.contains(.windowControl), let id = watchingID,
+      access?.viewableWindows.first(where: { $0.id == id })?.control == true
+    else { return false }
+    return true
+  }
+
+  private func sendFocus(_ focused: Bool) {
+    guard currentControlAuthorized else { return }
+    sendControl(.focus, focused: focused)
+  }
+
+  private func sendControl(
+    _ action: WindowControlAction, focused: Bool? = nil,
+    start: CGPoint? = nil, end: CGPoint? = nil,
+    width: Double? = nil, height: Double? = nil
+  ) {
+    guard currentControlAuthorized, let id = watchingID, let access, let channel else { return }
+    let isFocused = focused ?? viewerWindow?.isFocused ?? false
+    guard action == .focus || isFocused else { return }
+    guard nextControlSequence < UInt64.max else { return }
+    nextControlSequence += 1
+    let event = WindowControlEvent(
+      id: id, revision: access.revision, sequence: nextControlSequence, action: action,
+      focused: isFocused, x: start.map { Double($0.x) }, y: start.map { Double($0.y) },
+      endX: end.map { Double($0.x) }, endY: end.map { Double($0.y) },
+      width: width, height: height)
+    do {
+      try channel.send(action == .resize ? .resize : .input, event)
+    } catch {
+      reset("无法发送窗口控制 · \(error.localizedDescription)")
+    }
   }
 }

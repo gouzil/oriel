@@ -31,7 +31,7 @@ open build/Oriel.app
 
 观看期间，源机面板会显示「<设备名> 正在观看」、画面档位、停止共享按钮，以及本机编码侧的帧率、HEVC 载荷码率和编码回调时延 p50。停止共享或撤权后，两端都会停止发送并关闭接收窗。
 
-**键鼠控制和改窗（输入转发）尚未接入**：通过 Oriel 观看的窗口目前是只读的。
+窗口控制默认关闭；源机在「局域网设备」中明确批准某个窗口后，接收端可在投送窗口内点击、拖动、滚动、发送 `⌘F` 并拖动窗框同步源窗尺寸。接收窗口失去键盘焦点、源机撤销辅助功能或目标窗口被遮挡时会自动降回只读。
 
 ## 功能
 
@@ -39,6 +39,7 @@ open build/Oriel.app
 - **按窗口授权**：源机只发送「许可 ∩ 当前可见窗口」的画面；可逐窗授予或撤回观看与控制，也可以随时撤销对设备的信任。
 - **原生窗口选择器**：菜单栏 Apps / Recent 两种浏览方式、按来源 Mac 分组与字母色标、搜索、最近窗口记录。
 - **单窗口连续画面**：ScreenCaptureKit 单窗口采集 → VideoToolbox HEVC 实时编码 → 32 字节帧头分片 → QUIC datagram 经同一加密连接送达 → 接收端保留最新一帧、重组解码并以原生窗口呈现。
+- **窗口控制与重连**：控制事件带单调序号、授权版本和接收窗口焦点，源端逐次复核辅助功能、窗口身份和焦点；控制链路断开后按退避策略重连，旧连接帧和输入队列全部丢弃，首个新关键帧后才恢复画面。
 - **静态预览**：在双方未协商连续画面时，可请求获准窗口的 JPEG 预览。
 - **会话隔离基线**：源会话身份包含系统启动会话 UUID、源进程及其启动时间、系统窗口 ID；每次授权快照变更都会使旧预览失效，源机每 250 毫秒复核系统权限变化。
 
@@ -74,6 +75,8 @@ build/video-metrics-checks
 build/video-quality-checks
 build/source-scope-checks
 build/viewer-scope-checks
+build/access-checks --check-window-control-loopback
+build/access-checks --check-reconnect-backoff
 ```
 
 涉及钥匙串或本地配对回归的检查在专用测试环境中单独运行：
@@ -109,7 +112,7 @@ scripts/                构建、回归与基准脚本
 
 - ✅ 已合并：局域网发现、当面配对与授权（PR #1）；原生窗口选择器（PR #2）；Fixed 窗口生命周期与焦点验证（PR #3）；单窗口连续画面（PR #4）。
 - ⏳ 单窗口画面已实现，**两台物理 Mac 的画质实测（60 / 30 / 15 / 自动档、点选至首帧入队时延）尚未进行（待实测）**。
-- ⛔ 窗口控制与断线恢复（键鼠输入、改窗转发、断线重连）尚未接入。
+- ⏳ 窗口控制与断线恢复（点击、拖动、滚动、`⌘F`、改窗和退避重连）已实现并通过合成/回环检查，**物理双机 Safari、TCC 与弱网验收仍待完成**。
 - ⛔ 多窗口与弱网优化（多路并发、编码器配额、FEC）尚未开始。
 
-任务级进度见 [docs/oriel-tasks.md](docs/oriel-tasks.md)（2026-12-15 的快照，合并或验收完成后需手动同步更新），实时状态以 Git 历史与本文件「状态与路线图」一节为准；画质验收与基准证据以 [docs/oriel-quality-validation.md](docs/oriel-quality-validation.md) 为准；应用级运行与验收说明见 [apps/Oriel/README.md](apps/Oriel/README.md)。
+任务级进度见 [docs/oriel-tasks.md](docs/oriel-tasks.md)（2026-12-23 的快照，合并或验收完成后需手动同步更新），实时状态以 Git 历史与本文件「状态与路线图」一节为准；画质验收与基准证据以 [docs/oriel-quality-validation.md](docs/oriel-quality-validation.md) 为准；应用级运行与验收说明见 [apps/Oriel/README.md](apps/Oriel/README.md)。

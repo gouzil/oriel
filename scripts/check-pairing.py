@@ -117,6 +117,27 @@ def run(directory, bonjour):
         viewer.wait(phase="viewing", recording=False, windows=[], peers=1)
         print("PASS  denied, cancelled, mismatched and approved pairings", flush=True)
 
+        before = viewer.command("status")
+        viewer.command("drop")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            viewer_status = viewer.command("status")
+            source_status = source.command("status")
+            if (
+                viewer_status["phase"] == "viewing"
+                and source_status["phase"] == "hosting"
+                and viewer_status["connections"] > before["connections"]
+            ):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(
+                f"viewer did not reconnect after a dropped control link: "
+                f"viewer={viewer_status} source={source_status} before={before}"
+            )
+        assert viewer_status["windows"] == [] and source_status["windows"] == []
+        print("PASS  dropped control link reconnects with a fresh verified session", flush=True)
+
         source.command("permissions", recording=True, ax=False)
         source.wait(localWindows=["A", "B"])
         viewer.wait(windows=[], recording=True)

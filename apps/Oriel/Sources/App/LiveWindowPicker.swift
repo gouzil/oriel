@@ -35,8 +35,12 @@ struct LiveWindowPicker: View {
           }
           if let problem = model.videoProblem {
             Text(problem).font(.caption).foregroundStyle(.red).lineLimit(2)
+          } else if let control = model.controlStatus, control.outcome != .applied {
+            Text(control.message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
           } else if let stats = model.viewerStats {
             Text(stats.summary).font(.caption).foregroundStyle(.secondary)
+          } else if model.phase == .reconnecting {
+            Text("正在重连…").font(.caption).foregroundStyle(.secondary)
           } else {
             Text("连接中…").font(.caption).foregroundStyle(.secondary)
           }

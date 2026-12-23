@@ -5,8 +5,8 @@
 ## 依赖链
 
 - 主链：ORIE-1 → ORIE-2 / ORIE-3 / ORIE-7 / ORIE-8 → ORIE-4 → ORIE-5 → ORIE-6。
-- ORIE-4 的代码已经合并，但物理双机画质与完整验收尚未闭环，因此 ORIE-5 仍未开始。
-- ORIE-5 完成后才能建立 ORIE-6 需要的双机单窗口基线。
+- ORIE-4 的代码已经合并，但物理双机画质与完整验收尚未闭环。
+- ORIE-5 的窗口控制与断线恢复已实现并通过合成/回环检查，物理双机 Safari、TCC 和回显性能仍待验收；ORIE-6 尚未开始。
 
 ## 任务表
 
@@ -18,7 +18,7 @@
 | ORIE-7 | 实现可预览的窗口选择器 | done | [#2](https://github.com/gouzil/oriel/pull/2) | 原生 Apps / Recent 选择器、来源分组、搜索、历史与隐私过滤。 | 无 |
 | ORIE-8 | 在选择器 PR 中展示 Apps 和 Recent 截图 | done | [#2](https://github.com/gouzil/oriel/pull/2) | 两张实际渲染截图已内嵌。 | 无 |
 | ORIE-4 | 选择器与单窗口画面 | in progress | [#4](https://github.com/gouzil/oriel/pull/4)、[#10](https://github.com/gouzil/oriel/pull/10)、[#11](https://github.com/gouzil/oriel/pull/11)、[#12](https://github.com/gouzil/oriel/pull/12) | 单窗口 ScreenCaptureKit → HEVC → QUIC datagram → VideoToolbox 链路、隔离来宾 A/B 授权验收、解码恢复、队列检查与 1080p 编码基准已合并；自动档按共享窗口拥有者是否在前台选择档位。 | 两台物理 Mac 的 15/30/60/自动档 3×60 秒矩阵、可见画面与截图；逐帧复制/分配与队列剖析；完整 ORIE-4 验收。 |
-| ORIE-5 | 窗口控制与断线恢复 | todo | — | 协议保留 `input` / `resize`，已授权请求目前返回 `unavailable`。 | 输入与改窗转发、焦点/身份/授权复核、撤权降级、断线退避重连、暂停恢复和性能验收。 |
+| ORIE-5 | 窗口控制与断线恢复 | in progress | — | 输入/改窗协议、AX/CGEvent 投递、焦点与授权门禁、只读降级、250 ms–5 s 退避重连、旧队列清理和合成回环检查已实现。 | 物理双机 Safari 正例与反例、TCC 撤权、遮挡/Space 录像、断网恢复和输入到回显 p95 验收。 |
 | ORIE-6 | 多窗口与弱网优化 | backlog | — | 单窗口数据面已经支持带 stream ID 的 datagram 帧。 | 多路并发、编码器配额、FEC、丢包与带宽阶跃调优。 |
 
 ## 已完成的基础验证
@@ -33,7 +33,7 @@
 ## 还没做
 
 - ORIE-4：物理双机画质矩阵与完整 GUI 截图；逐帧桥接复制/分配和队列剖析。
-- ORIE-5：全部窗口控制、改窗、只读降级、断线重连和暂停恢复。
+- ORIE-5：物理双机 Safari/TCC/遮挡/Space/断网验收与输入到回显 p95 测量。
 - ORIE-6：多窗口并发、编码器配额、FEC 与弱网调优。
 - 性能残余：严格 200 fps 合成短测重建后为 199.6–199.8 fps，尚未过 200.0 门槛；该结果不等于端到端串流性能。
 - 前序真机证据：ORIE-2 的遮挡/Space 与撤权记录，ORIE-3 的物理 WAN 断线与生产钥匙串记录。
@@ -54,6 +54,8 @@ build/video-metrics-checks
 build/video-quality-checks
 build/source-scope-checks
 build/viewer-scope-checks
+build/access-checks --check-window-control-loopback
+build/access-checks --check-reconnect-backoff
 scripts/preview-picker.sh --test
 
 # 配对、授权与 Bonjour 回归
