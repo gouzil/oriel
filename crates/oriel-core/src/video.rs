@@ -622,6 +622,100 @@ mod tests {
         assert_eq!(reassembler.counters().recovered, 0);
     }
 
+    fn loss_pattern(frame: u64, index: u64, percent: u64) -> bool {
+        if percent == 0 {
+            return false;
+        }
+        let mut value = frame
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ index.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value ^= value >> 30;
+        value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value ^= value >> 27;
+        value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^= value >> 31;
+        value % 100 < percent
+    }
+
+    fn simulated_loss(
+        fec: bool,
+        percent: u64,
+        frames: u64,
+    ) -> (u64, u64, u64, u64) {
+        let payload: Vec<u8> = (0..6000).map(|index| (index * 29 % 251) as u8).collect();
+        let mut reassembler = Reassembler::default();
+        reassembler.watch(1);
+        let mut delivered = 0;
+        let mut expected_delivered = 0;
+        let mut expected_recovered = 0;
+        for sequence in 1..=frames {
+            let datagrams =
+                picture_datagrams(1, &payload, false, sequence, sequence as i64, 300, fec)
+                    .unwrap();
+            let data_count = datagrams.len() - usize::from(fec);
+            let dropped_data = (0..data_count)
+                .filter(|index| loss_pattern(sequence, *index as u64, percent))
+                .count();
+            let parity_dropped =
+                fec && loss_pattern(sequence, data_count as u64, percent);
+            let recovered = fec && dropped_data == 1 && !parity_dropped;
+            if dropped_data == 0 || recovered {
+                expected_delivered += 1;
+            }
+            if recovered {
+                expected_recovered += 1;
+            }
+            for (index, datagram) in datagrams.iter().enumerate() {
+                if loss_pattern(sequence, index as u64, percent) {
+                    continue;
+                }
+                if reassembler
+                    .push(datagram, sequence as i64 * 100 + index as i64)
+                    .is_some()
+                {
+                    delivered += 1;
+                }
+            }
+        }
+        (
+            delivered,
+            expected_delivered,
+            reassembler.counters().recovered,
+            expected_recovered,
+        )
+    }
+
+    #[test]
+    fn simulated_zero_one_and_five_percent_loss_compare_fec() {
+        let frames = 500;
+        for percent in [0, 1, 5] {
+            let plain = simulated_loss(false, percent, frames);
+            assert_eq!(plain.0, plain.1, "plain delivery mismatch at {percent}%");
+            assert_eq!(plain.2, 0);
+            let protected = simulated_loss(true, percent, frames);
+            assert_eq!(
+                protected.0, protected.1,
+                "FEC delivery mismatch at {percent}%"
+            );
+            assert_eq!(
+                protected.2, protected.3,
+                "FEC recovery counter mismatch at {percent}%"
+            );
+            println!(
+                "loss={}% plain={}/{} fec={}/{} recovered={}",
+                percent, plain.0, frames, protected.0, frames, protected.2
+            );
+            if percent == 0 {
+                assert_eq!(protected.0, frames);
+            } else {
+                assert!(
+                    protected.0 > plain.0,
+                    "FEC must improve delivery under {percent}% datagram loss"
+                );
+            }
+        }
+    }
+
     #[test]
     fn stream_identity_is_parsed_before_reassembly() {
         let packet = scoped_datagram(7, 1, 0, b"x");
