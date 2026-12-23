@@ -49,7 +49,8 @@ if [[ ${1:-} == --test ]]; then
         apps/Oriel/Tests/DecoderChecks.swift -o build/decoder-checks
     xcrun swiftc -swift-version 5 -parse-as-library "$src/CoreBridge/VideoMetrics.swift" \
         apps/Oriel/Tests/VideoMetricsChecks.swift -o build/video-metrics-checks
-    xcrun swiftc -swift-version 5 -parse-as-library "$src/Sharing/VideoQualityQueue.swift" \
+    xcrun swiftc -swift-version 5 -parse-as-library \
+        "$src/Sharing/VideoQualityQueue.swift" "$src/Sharing/AutoQualityPolicy.swift" \
         apps/Oriel/Tests/VideoQualityChecks.swift -o build/video-quality-checks
     xcrun swiftc -swift-version 5 -parse-as-library "$src/Sharing/ScopedVideoState.swift" \
         apps/Oriel/Tests/SourceScopeChecks.swift -o build/source-scope-checks

@@ -17,7 +17,7 @@
 | ORIE-3 | 局域网发现、配对与授权 | done | [#1](https://github.com/gouzil/oriel/pull/1)、[#5](https://github.com/gouzil/oriel/pull/5)、[#6](https://github.com/gouzil/oriel/pull/6)、[#7](https://github.com/gouzil/oriel/pull/7) | Bonjour、双向 TLS、配对、逐窗授权、撤信、回环与 Bonjour 回归通过；配对方向标签已修正。 | 物理拔 WAN 线冷启动、生产钥匙串和真实双机双向信任记录。 |
 | ORIE-7 | 实现可预览的窗口选择器 | done | [#2](https://github.com/gouzil/oriel/pull/2) | 原生 Apps / Recent 选择器、来源分组、搜索、历史与隐私过滤。 | 无 |
 | ORIE-8 | 在选择器 PR 中展示 Apps 和 Recent 截图 | done | [#2](https://github.com/gouzil/oriel/pull/2) | 两张实际渲染截图已内嵌。 | 无 |
-| ORIE-4 | 选择器与单窗口画面 | in progress | [#4](https://github.com/gouzil/oriel/pull/4)、[#10](https://github.com/gouzil/oriel/pull/10)、[#11](https://github.com/gouzil/oriel/pull/11)、[#12](https://github.com/gouzil/oriel/pull/12) | 单窗口 ScreenCaptureKit → HEVC → QUIC datagram → VideoToolbox 链路、隔离来宾 A/B 授权验收、解码恢复、队列检查与 1080p 编码基准已合并。 | 两台物理 Mac 的 15/30/60/自动档 3×60 秒矩阵、可见画面与截图；自动档语义；逐帧复制/分配与队列剖析；完整 ORIE-4 验收。 |
+| ORIE-4 | 选择器与单窗口画面 | in progress | [#4](https://github.com/gouzil/oriel/pull/4)、[#10](https://github.com/gouzil/oriel/pull/10)、[#11](https://github.com/gouzil/oriel/pull/11)、[#12](https://github.com/gouzil/oriel/pull/12) | 单窗口 ScreenCaptureKit → HEVC → QUIC datagram → VideoToolbox 链路、隔离来宾 A/B 授权验收、解码恢复、队列检查与 1080p 编码基准已合并；自动档按共享窗口拥有者是否在前台选择档位。 | 两台物理 Mac 的 15/30/60/自动档 3×60 秒矩阵、可见画面与截图；逐帧复制/分配与队列剖析；完整 ORIE-4 验收。 |
 | ORIE-5 | 窗口控制与断线恢复 | todo | — | 协议保留 `input` / `resize`，已授权请求目前返回 `unavailable`。 | 输入与改窗转发、焦点/身份/授权复核、撤权降级、断线退避重连、暂停恢复和性能验收。 |
 | ORIE-6 | 多窗口与弱网优化 | backlog | — | 单窗口数据面已经支持带 stream ID 的 datagram 帧。 | 多路并发、编码器配额、FEC、丢包与带宽阶跃调优。 |
 
@@ -32,7 +32,7 @@
 
 ## 还没做
 
-- ORIE-4：物理双机画质矩阵与完整 GUI 截图；自动档是否应跟随共享窗口拥有者；逐帧桥接复制/分配和队列剖析。
+- ORIE-4：物理双机画质矩阵与完整 GUI 截图；逐帧桥接复制/分配和队列剖析。
 - ORIE-5：全部窗口控制、改窗、只读降级、断线重连和暂停恢复。
 - ORIE-6：多窗口并发、编码器配额、FEC 与弱网调优。
 - 性能残余：严格 200 fps 合成短测重建后为 199.6–199.8 fps，尚未过 200.0 门槛；该结果不等于端到端串流性能。
