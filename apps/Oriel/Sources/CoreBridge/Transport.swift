@@ -82,15 +82,20 @@ final class ControlChannel {
   func startVideo(_ sink: FrameSink) throws { try link.startVideo(sink: sink) }
 
   func watchVideo(stream: UInt64) throws { try link.watchVideo(stream: stream) }
+  func setVideoStreams(_ streams: [UInt64]) throws { try link.setVideoStreams(streams: streams) }
   func stopVideo() { link.stopVideo() }
 
   /// Copies one encoded HEVC picture into QUIC datagrams and returns the chunk
   /// count. Safe to call from the encoder callback thread.
   @discardableResult
-  func sendFrame(_ data: Data, keyframe: Bool, stream: UInt64) throws -> UInt32 {
-    try link.sendFrame(
-      stream: stream, frame: data, keyframe: keyframe,
-      sentMicros: Int64(Date().timeIntervalSince1970 * 1_000_000))
+  func sendFrame(_ data: Data, keyframe: Bool, stream: UInt64, fec: Bool = false) throws -> UInt32 {
+    let sentMicros = Int64(Date().timeIntervalSince1970 * 1_000_000)
+    if fec {
+      return try link.sendFrameWithFec(
+        stream: stream, frame: data, keyframe: keyframe, sentMicros: sentMicros, fec: true)
+    }
+    return try link.sendFrame(
+      stream: stream, frame: data, keyframe: keyframe, sentMicros: sentMicros)
   }
 
   func videoCounters() -> VideoCounters { link.videoCounters() }

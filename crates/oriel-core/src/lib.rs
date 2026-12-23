@@ -3,8 +3,8 @@ mod video;
 mod wire;
 
 use std::fmt::Display;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -160,7 +160,7 @@ pub struct Link {
     runtime: tokio::runtime::Handle,
     video_reader: std::sync::Mutex<Option<VideoReader>>,
     send_counters: std::sync::Mutex<VideoCounters>,
-    video_sequence: AtomicU64,
+    video_sequence: std::sync::Mutex<HashMap<u64, u64>>,
 }
 
 fn format_endpoint(address: SocketAddr) -> String {
@@ -234,7 +234,7 @@ impl Link {
             runtime,
             video_reader: std::sync::Mutex::new(None),
             send_counters: std::sync::Mutex::new(VideoCounters::default()),
-            video_sequence: AtomicU64::new(0),
+            video_sequence: std::sync::Mutex::new(HashMap::new()),
         }))
     }
 }
@@ -280,6 +280,14 @@ impl Link {
         Ok(())
     }
 
+    /// Selects all streams that should be reassembled concurrently; 0 clears.
+    pub fn set_video_streams(&self, streams: Vec<u64>) -> Result<(), CoreError> {
+        let slot = self.video_reader.lock().map_err(failure)?;
+        let reader = slot.as_ref().ok_or_else(|| failure("picture reader not started"))?;
+        reader.set_streams(streams);
+        Ok(())
+    }
+
     pub fn stop_video(&self) {
         if let Ok(mut slot) = self.video_reader.lock() {
             if let Some(reader) = slot.take() {
@@ -297,8 +305,44 @@ impl Link {
         keyframe: bool,
         sent_micros: i64,
     ) -> Result<u32, CoreError> {
-        let sequence = self.video_sequence.fetch_add(1, Ordering::Relaxed);
-        match video::send_picture(&self.conn, stream, &frame, keyframe, sequence, sent_micros) {
+        self.send_frame_inner(stream, frame, keyframe, sent_micros, false)
+    }
+
+    pub fn send_frame_with_fec(
+        &self,
+        stream: u64,
+        frame: Vec<u8>,
+        keyframe: bool,
+        sent_micros: i64,
+        fec: bool,
+    ) -> Result<u32, CoreError> {
+        self.send_frame_inner(stream, frame, keyframe, sent_micros, fec)
+    }
+
+    fn send_frame_inner(
+        &self,
+        stream: u64,
+        frame: Vec<u8>,
+        keyframe: bool,
+        sent_micros: i64,
+        fec: bool,
+    ) -> Result<u32, CoreError> {
+        let sequence = {
+            let mut sequences = self.video_sequence.lock().map_err(failure)?;
+            let entry = sequences.entry(stream).or_insert(0);
+            let sequence = *entry;
+            *entry += 1;
+            sequence
+        };
+        match video::send_picture(
+            &self.conn,
+            stream,
+            &frame,
+            keyframe,
+            sequence,
+            sent_micros,
+            fec,
+        ) {
             Ok(chunks) => {
                 if let Ok(mut counters) = self.send_counters.lock() {
                     counters.sent_frames += 1;
@@ -352,6 +396,14 @@ impl Drop for Link {
 mod tests {
     use super::*;
 
+    struct ChannelSink(mpsc::UnboundedSender<video::ReceivedFrame>);
+
+    impl FrameSink for ChannelSink {
+        fn on_frame(&self, frame: video::ReceivedFrame) {
+            let _ = self.0.send(frame);
+        }
+    }
+
     #[tokio::test]
     async fn old_certificate_cannot_connect_to_a_rekeyed_source() {
         let old = create_identity().unwrap();
@@ -366,6 +418,69 @@ mod tests {
             .unwrap();
         let address = format!("[::1]:{}", source.port().unwrap());
         assert!(viewer.dial(address, old.certificate).await.is_err());
+        source.stop();
+        viewer.stop();
+    }
+
+    #[tokio::test]
+    async fn concurrent_streams_and_fec_share_one_picture_reader() {
+        let source_identity = create_identity().unwrap();
+        let certificate = source_identity.certificate.clone();
+        let source = listen(source_identity, "[::1]:0".into()).await.unwrap();
+        let viewer = listen(create_identity().unwrap(), "[::1]:0".into())
+            .await
+            .unwrap();
+        let address = format!("[::1]:{}", source.port().unwrap());
+        let accepted = tokio::spawn({
+            let source = source.clone();
+            async move { source.accept().await.unwrap() }
+        });
+        let viewer_link = viewer.dial(address, certificate).await.unwrap();
+        viewer_link
+            .send(Packet {
+                kind: 1,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        let source_link = accepted.await.unwrap();
+        let (sender, mut received) = mpsc::unbounded_channel();
+        viewer_link
+            .start_video(Arc::new(ChannelSink(sender)))
+            .unwrap();
+        viewer_link.set_video_streams(vec![1, 2, 3]).unwrap();
+        assert_eq!(
+            source_link
+                .send_frame(1, b"first".to_vec(), true, 1)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            source_link
+                .send_frame(2, b"second".to_vec(), true, 2)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            source_link
+                .send_frame_with_fec(3, b"protected".to_vec(), true, 3, true)
+                .unwrap(),
+            2
+        );
+        let mut pictures = HashMap::new();
+        timeout(Duration::from_secs(2), async {
+            while pictures.len() < 3 {
+                if let Some(frame) = received.recv().await {
+                    pictures.insert(frame.stream, frame.bytes);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pictures[&1], b"first");
+        assert_eq!(pictures[&2], b"second");
+        assert_eq!(pictures[&3], b"protected");
+        source_link.close();
+        viewer_link.close();
         source.stop();
         viewer.stop();
     }
