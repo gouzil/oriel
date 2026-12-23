@@ -15,14 +15,28 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   private let letter: String
   private let tint: NSColor
   private let statusLabel = NSTextField(labelWithString: "连接中…")
+  private let sourceLabel = NSTextField(labelWithString: "")
+  private let reconnectPanel = NSVisualEffectView()
+  private let reconnectStack = NSStackView()
   private var measurements: ViewerVideoMeasurements
   private var timer: Timer?
   private var closed = false
+  private var controlAuthorized = false
+  private var controlResult: WindowControlResult?
+  private var reconnecting = false
+  private var appObservers: [NSObjectProtocol] = []
 
   var canPresent: (@MainActor () -> Bool)?
   var onFirstPicture: (() -> Void)?
   var onClose: (() -> Void)?
   var onStats: ((VideoMetrics) -> Void)?
+  var onGesture: ((WindowControlAction, CGPoint, CGPoint?) -> Void)?
+  var onResize: ((CGSize) -> Void)?
+  var onFocus: ((Bool) -> Void)?
+  var onRetryReconnect: (() -> Void)?
+  var onEndReconnect: (() -> Void)?
+
+  var isFocused: Bool { window.isKeyWindow && NSApplication.shared.isActive }
 
   init(peer: String, windowTitle: String, pin: String, selectedAt: UInt64) {
     measurements = ViewerVideoMeasurements(selectedAt: selectedAt)
@@ -37,11 +51,16 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       backing: .buffered, defer: false)
     super.init()
     window.title = "\(peer) · \(windowTitle)"
+    sourceLabel.stringValue = "来源 \(peer) · 只读"
     window.isReleasedWhenClosed = false
     window.delegate = self
     window.titlebarAppearsTransparent = false
     window.contentMinSize = NSSize(width: 360, height: 260)
     window.contentView = makeContent()
+    surface.onGesture = { [weak self] action, start, end in
+      guard let self, self.isFocused, self.controlAuthorized else { return }
+      self.onGesture?(action, start, end)
+    }
     decoder.onFrame = { [weak self] image, pts, _, epoch in
       self?.present(image, pts: pts, epoch: epoch)
     }
@@ -51,6 +70,52 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     window.center()
     window.makeKeyAndOrderFront(nil)
     NSApplication.shared.activate(ignoringOtherApps: true)
+    window.makeFirstResponder(surface)
+    installAppObservers()
+    reportFocus()
+  }
+
+  func updateControl(authorized: Bool, status: WindowControlResult?) {
+    controlAuthorized = authorized
+    controlResult = status
+    guard !reconnecting else { return }
+    applyControlLabel()
+  }
+
+  private func applyControlLabel() {
+    let state: String
+    if !controlAuthorized {
+      state = "只读"
+    } else if let controlResult, controlResult.outcome != .applied {
+      let detail = controlResult.message.replacingOccurrences(of: "只读 · ", with: "")
+      state = detail.isEmpty ? "只读" : "只读 · \(detail)"
+    } else {
+      state = "可操作"
+    }
+    sourceLabel.stringValue = "来源 \(peer) · \(state)"
+  }
+
+  func beginReconnecting() {
+    guard !closed else { return }
+    reconnecting = true
+    decoder.invalidate()
+    surface.clear()
+    surface.videoSize = .zero
+    statusLabel.stringValue = "正在重连…"
+    sourceLabel.stringValue = "来源 \(peer) · 正在重连"
+    reconnectPanel.isHidden = false
+    window.makeFirstResponder(surface)
+  }
+
+  func prepareForReconnect(selectedAt: UInt64) {
+    measurements = ViewerVideoMeasurements(selectedAt: selectedAt)
+    reconnecting = true
+    decoder.invalidate()
+    surface.clear()
+    surface.videoSize = .zero
+    statusLabel.stringValue = "正在重连…"
+    reconnectPanel.isHidden = false
+    window.makeFirstResponder(surface)
   }
 
   func receive(_ frame: ReceivedFrame) {
@@ -64,6 +129,8 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     timer = nil
     decoder.invalidate()
     surface.clear()
+    reconnectPanel.isHidden = true
+    removeAppObservers()
     window.orderOut(nil)
     onClose?()
   }
@@ -75,7 +142,38 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     timer = nil
     decoder.invalidate()
     surface.clear()
+    reconnectPanel.isHidden = true
+    removeAppObservers()
     onClose?()
+  }
+
+  func windowDidBecomeKey(_ notification: Notification) { reportFocus() }
+  func windowDidResignKey(_ notification: Notification) { reportFocus() }
+  func windowDidEndLiveResize(_ notification: Notification) {
+    onResize?(surface.bounds.size)
+  }
+
+  private func reportFocus() {
+    guard !closed else { return }
+    onFocus?(isFocused)
+  }
+
+  @objc private func retryReconnect() { onRetryReconnect?() }
+  @objc private func endReconnect() { onEndReconnect?() }
+
+  private func installAppObservers() {
+    guard appObservers.isEmpty else { return }
+    let center = NotificationCenter.default
+    for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+      appObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        DispatchQueue.main.async { self?.reportFocus() }
+      })
+    }
+  }
+
+  private func removeAppObservers() {
+    appObservers.forEach(NotificationCenter.default.removeObserver)
+    appObservers.removeAll()
   }
 
   // MARK: - Presentation
@@ -87,8 +185,13 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       // Main owns session replacement and presentation; there is no queue hop here.
       guard self.decoder.canPresent(epoch) else { return }
       self.surface.enqueue(sample)
+      self.surface.videoSize = CGSize(
+        width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
       let now = VideoStatistics.now()
       if self.measurements.recordEnqueue(at: now) {
+        self.reconnecting = false
+        self.reconnectPanel.isHidden = true
+        self.applyControlLabel()
         self.onFirstPicture?()
         self.publish(at: now)
         self.sizeToVideo(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
@@ -137,6 +240,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       origin.y = screen.visibleFrame.midY - window.frame.height / 2
       window.setFrameOrigin(origin)
     }
+    window.makeFirstResponder(surface)
   }
 
   private func startTimer() {
@@ -171,13 +275,12 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     let name = NSTextField(labelWithString: "\(peer) · \(windowTitle)")
     name.font = .systemFont(ofSize: 13, weight: .semibold)
     name.lineBreakMode = .byTruncatingTail
-    let source = NSTextField(labelWithString: "来源 \(peer) · 只读")
-    source.font = .systemFont(ofSize: 11)
-    source.textColor = .secondaryLabelColor
+    sourceLabel.font = .systemFont(ofSize: 11)
+    sourceLabel.textColor = .secondaryLabelColor
     statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
     statusLabel.textColor = .secondaryLabelColor
 
-    let labels = NSStackView(views: [name, source])
+    let labels = NSStackView(views: [name, sourceLabel])
     labels.orientation = .vertical
     labels.alignment = .leading
     labels.spacing = 1
@@ -191,6 +294,28 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     header.addSubview(statusLabel)
     surface.translatesAutoresizingMaskIntoConstraints = false
     content.addSubview(surface)
+    reconnectPanel.translatesAutoresizingMaskIntoConstraints = false
+    reconnectPanel.material = .hudWindow
+    reconnectPanel.blendingMode = .withinWindow
+    reconnectPanel.state = .active
+    reconnectPanel.wantsLayer = true
+    reconnectPanel.layer?.cornerRadius = 12
+    reconnectPanel.isHidden = true
+    content.addSubview(reconnectPanel)
+    reconnectStack.translatesAutoresizingMaskIntoConstraints = false
+    reconnectStack.orientation = .vertical
+    reconnectStack.alignment = .centerX
+    reconnectStack.spacing = 10
+    let reconnectTitle = NSTextField(labelWithString: "正在重连…")
+    reconnectTitle.font = .systemFont(ofSize: 15, weight: .semibold)
+    let retryButton = NSButton(title: "立即重试", target: self, action: #selector(retryReconnect))
+    let endButton = NSButton(title: "结束", target: self, action: #selector(endReconnect))
+    let buttons = NSStackView(views: [retryButton, endButton])
+    buttons.orientation = .horizontal
+    buttons.spacing = 8
+    reconnectStack.addArrangedSubview(reconnectTitle)
+    reconnectStack.addArrangedSubview(buttons)
+    reconnectPanel.addSubview(reconnectStack)
 
     NSLayoutConstraint.activate([
       header.topAnchor.constraint(equalTo: content.topAnchor),
@@ -210,6 +335,13 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       surface.leadingAnchor.constraint(equalTo: content.leadingAnchor),
       surface.trailingAnchor.constraint(equalTo: content.trailingAnchor),
       surface.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+      reconnectPanel.centerXAnchor.constraint(equalTo: surface.centerXAnchor),
+      reconnectPanel.centerYAnchor.constraint(equalTo: surface.centerYAnchor),
+      reconnectPanel.widthAnchor.constraint(greaterThanOrEqualToConstant: 190),
+      reconnectStack.topAnchor.constraint(equalTo: reconnectPanel.topAnchor, constant: 16),
+      reconnectStack.bottomAnchor.constraint(equalTo: reconnectPanel.bottomAnchor, constant: -16),
+      reconnectStack.leadingAnchor.constraint(equalTo: reconnectPanel.leadingAnchor, constant: 18),
+      reconnectStack.trailingAnchor.constraint(equalTo: reconnectPanel.trailingAnchor, constant: -18),
     ])
     return content
   }
@@ -219,6 +351,11 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
 /// decoded, so the layer only presents them at the right size and scale.
 final class VideoSurfaceView: NSView {
   private let display = AVSampleBufferDisplayLayer()
+  private var dragStart: CGPoint?
+  var videoSize = CGSize.zero
+  var onGesture: ((WindowControlAction, CGPoint, CGPoint?) -> Void)?
+
+  override var acceptsFirstResponder: Bool { true }
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -252,6 +389,57 @@ final class VideoSurfaceView: NSView {
 
   func clear() {
     display.flushAndRemoveImage()
+  }
+
+  private var imageRect: CGRect {
+    guard videoSize.width > 0, videoSize.height > 0 else { return .zero }
+    let scale = min(bounds.width / videoSize.width, bounds.height / videoSize.height)
+    let width = videoSize.width * scale
+    let height = videoSize.height * scale
+    return CGRect(
+      x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+  }
+
+  private func normalized(_ event: NSEvent) -> CGPoint? {
+    let rect = imageRect
+    guard !rect.isEmpty else { return nil }
+    let point = convert(event.locationInWindow, from: nil)
+    guard rect.contains(point) else { return nil }
+    return CGPoint(
+      x: (point.x - rect.minX) / rect.width,
+      y: (rect.maxY - point.y) / rect.height)
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    window?.makeFirstResponder(self)
+    dragStart = normalized(event)
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    guard let start = dragStart, let end = normalized(event) else {
+      dragStart = nil
+      return
+    }
+    dragStart = nil
+    if hypot(end.x - start.x, end.y - start.y) < 0.012 {
+      onGesture?(.click, end, nil)
+    } else {
+      onGesture?(.drag, start, end)
+    }
+  }
+
+  override func scrollWheel(with event: NSEvent) {
+    guard event.scrollingDeltaY != 0, let point = normalized(event) else { return }
+    onGesture?(event.scrollingDeltaY > 0 ? .scrollUp : .scrollDown, point, nil)
+  }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    if flags == .command && event.charactersIgnoringModifiers?.lowercased() == "f" {
+      onGesture?(.find, .zero, nil)
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
   }
 }
 

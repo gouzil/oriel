@@ -11,6 +11,7 @@ final class SourceSession: ObservableObject {
   @Published private(set) var videoStats: VideoMetrics?
   @Published private(set) var videoQualityStatus: String?
   @Published private(set) var videoProblem: String?
+  @Published private(set) var controlStatus: WindowControlResult?
 
   private let pin: String
   private let store: DeviceStore
@@ -26,6 +27,7 @@ final class SourceSession: ObservableObject {
   private var pendingPreview: WindowRequest?
   private var active = true
   private var recordingEpoch = 0
+  private var inventoryReady = false
   private var streamer: WindowStreamer?
   private let videoLink = UUID()
   private var videoScope = ScopedVideoState()
@@ -34,6 +36,9 @@ final class SourceSession: ObservableObject {
   private var videoGate: VideoSendGate?
   private var videoQuality: VideoQuality = .auto
   private var activationObservers: [NSObjectProtocol] = []
+  private var controlPolling: Task<Void, Never>?
+  private var controlGate = WindowControlState()
+  private var lastReportedControl: WindowControlResult?
 
   var isStreaming: Bool { videoRequest != nil }
 
@@ -72,18 +77,33 @@ final class SourceSession: ObservableObject {
             if epoch == recordingEpoch {
               if windows != current { windows = current }
               inventoryError = nil
+              inventoryReady = true
             }
           } catch {
             guard active else { return }
             windows = []
             inventoryError = error.localizedDescription
+            inventoryReady = true
           }
           do { try refreshAccess() } catch {
             failed(error)
             return
           }
         }
+        if !source.permissions.recording {
+          inventoryReady = true
+          do { try refreshAccess() } catch {
+            failed(error)
+            return
+          }
+        }
         try? await Task.sleep(for: .seconds(1))
+      }
+    }
+    controlPolling = Task {
+      while active && !Task.isCancelled {
+        await pollControl()
+        try? await Task.sleep(for: .milliseconds(250))
       }
     }
   }
@@ -93,6 +113,7 @@ final class SourceSession: ObservableObject {
     polling?.cancel()
     enumeration?.cancel()
     capture?.cancel()
+    controlPolling?.cancel()
     pendingPreview = nil
     stopVideo(notifyPeer: false)
     videoScope.replaceConnection(nil)
@@ -102,6 +123,9 @@ final class SourceSession: ObservableObject {
     controlled.removeAll()
     videoStats = nil
     videoProblem = nil
+    controlStatus = nil
+    controlGate.reset()
+    lastReportedControl = nil
   }
 
   private func refreshAccess() throws {
@@ -118,6 +142,10 @@ final class SourceSession: ObservableObject {
     requested.formIntersection(ids)
     controlled.formIntersection(ids)
     if !permissions.accessibility { controlled.removeAll() }
+    if let watching = videoRequest, !controlled.contains(watching.id) {
+      controlGate.reset()
+      controlStatus = nil
+    }
     let shares = visible.map {
       SharedWindow(
         window: $0, control: controlled.contains($0.id), controlRequested: requested.contains($0.id)
@@ -125,10 +153,13 @@ final class SourceSession: ObservableObject {
     }
     videoScope.replaceGrants(ids)
     if let watching = videoRequest, !ids.contains(watching.id) {
-      stopVideo(notifyPeer: true)
+      stopVideo(
+        notifyPeer: true,
+        reason: source.permissions.recording ? "源窗口已关闭或退出 · 请重新选择" : nil)
     }
     var next = AccessSnapshot(
-      permissions: permissions, windows: shares, revision: access?.revision ?? 0)
+      permissions: permissions, windows: shares, revision: access?.revision ?? 0,
+      inventoryReady: inventoryReady)
     guard next != access else { return }
     next.revision += 1
     try channel.send(.access, next)
@@ -155,8 +186,14 @@ final class SourceSession: ObservableObject {
       if allow {
         guard source.permissions.accessibility, requested.contains(id) else { return }
         controlled.insert(id)
+        controlGate.reset()
+        Task { try? await source.prepareControl(id) }
       } else {
         controlled.remove(id)
+        if videoRequest?.id == id {
+          controlGate.reset()
+          controlStatus = nil
+        }
       }
       requested.remove(id)
       try refreshAccess()
@@ -221,6 +258,54 @@ final class SourceSession: ObservableObject {
     }
   }
 
+  func receiveControl(_ kind: MessageKind, body: Data) async throws {
+    guard kind == .input || kind == .resize else { throw SharingError.invalidMessage }
+    try refreshAccess()
+    let decoder = JSONDecoder()
+    guard let event = try? decoder.decode(WindowControlEvent.self, from: body) else {
+      try receive(kind, request: decoder.decode(WindowRequest.self, from: body))
+      return
+    }
+    if let rejection = controlGate.accept(event) {
+      try sendControlResult(rejection)
+      return
+    }
+    guard event.id == videoRequest?.id, access?.revision == event.revision,
+      let shared = access?.windows.first(where: { $0.id == event.id }), shared.control else {
+      try sendControlResult(WindowControlResult(
+        id: event.id, revision: event.revision, sequence: event.sequence,
+        outcome: .denied, message: "窗口控制未授权或授权版本已变化"))
+      return
+    }
+    guard source.permissions.accessibility else {
+      try sendControlResult(WindowControlResult(
+        id: event.id, revision: event.revision, sequence: event.sequence,
+        outcome: .unavailable, message: "源机缺少辅助功能权限"))
+      return
+    }
+    if event.action == .focus {
+      let result = WindowControlResult(
+        id: event.id, revision: event.revision, sequence: event.sequence,
+        outcome: event.focused ? .applied : .paused,
+        message: event.focused ? "可操作" : "只读 · 接收窗口未聚焦")
+      try sendControlResult(result)
+      return
+    }
+    let expected: MessageKind = event.action == .resize ? .resize : .input
+    guard kind == expected else {
+      try sendControlResult(WindowControlResult(
+        id: event.id, revision: event.revision, sequence: event.sequence,
+        outcome: .denied, message: "控制动作与消息类型不一致"))
+      return
+    }
+    let result = await source.performControl(event)
+    if event.action == .resize, result.outcome == .applied,
+      let width = result.width, let height = result.height {
+      streamer?.windowDidResize(width: width, height: height)
+    }
+    try sendControlResult(result)
+  }
+
   // MARK: - Picture
 
   func setVideoQuality(_ quality: VideoQuality) {
@@ -230,6 +315,15 @@ final class SourceSession: ObservableObject {
 
   /// Stops sharing the picture with the connected viewer, keeping the session.
   func stopSharing() { stopVideo(notifyPeer: true) }
+
+  #if ORIEL_TESTING
+  func activateControlForTesting(_ request: ScopedVideoRequest) {
+    videoRequest = request
+    _ = videoScope.begin(window: request.id, stream: request.stream)
+    _ = videoScope.markReady(connection: videoLink, stream: request.stream)
+    controlGate.reset()
+  }
+  #endif
 
   func requestVideo(_ request: ScopedVideoRequest) throws {
     guard active, features.contains(.scopedWindowVideo) else { return }
@@ -299,6 +393,9 @@ final class SourceSession: ObservableObject {
       guard videoScope.markReady(connection: videoLink, stream: request.stream) else { return }
       gate.open()
       observeActivation()
+      if controlled.contains(request.id) {
+        Task { try? await source.prepareControl(request.id) }
+      }
     } catch {
       guard !Task.isCancelled, isCurrent(request) else { return }
       stopVideo(notifyPeer: false)
@@ -311,10 +408,10 @@ final class SourceSession: ObservableObject {
   private func videoFailed(_ request: ScopedVideoRequest, _ message: String) {
     guard isCurrent(request) else { return }
     videoProblem = message
-    stopVideo(notifyPeer: true)
+    stopVideo(notifyPeer: true, reason: message)
   }
 
-  private func stopVideo(notifyPeer: Bool) {
+  private func stopVideo(notifyPeer: Bool, reason: String? = nil) {
     videoGate?.close()
     videoGate = nil
     videoStartTask?.cancel()
@@ -327,11 +424,60 @@ final class SourceSession: ObservableObject {
       _ = videoScope.acceptStop(connection: videoLink, stream: request.stream)
       videoRequest = nil
       if notifyPeer {
-        try? channel.send(.videoStop, ScopedVideoStop(id: request.id, stream: request.stream))
+        try? channel.send(
+          .videoStop, ScopedVideoStop(id: request.id, stream: request.stream, reason: reason))
       }
     }
     videoStats = nil
     videoQualityStatus = nil
+    controlStatus = nil
+    controlGate.reset()
+    lastReportedControl = nil
+  }
+
+  private func sendControlResult(_ result: WindowControlResult) throws {
+    controlStatus = result
+    try channel.send(.operationResult, result)
+  }
+
+  private func pollControl() async {
+    guard active, features.contains(.windowControl), let request = videoRequest, let access,
+      let shared = access.windows.first(where: { $0.id == request.id }) else { return }
+    let availability: WindowControlAvailability
+    if shared.control {
+      availability = await source.controlAvailability(request.id)
+    } else {
+      availability = await source.windowAvailability(request.id)
+    }
+    let result: WindowControlResult
+    switch availability {
+    case .available:
+      if shared.control {
+        result = WindowControlResult(
+          id: request.id, revision: access.revision, sequence: 0,
+          outcome: controlGate.focused ? .applied : .paused,
+          message: controlGate.focused ? "可操作" : "只读 · 接收窗口未聚焦")
+      } else {
+        result = WindowControlResult(
+          id: request.id, revision: access.revision, sequence: 0,
+          outcome: .applied, message: "只读")
+      }
+    case .paused(let message):
+      result = WindowControlResult(
+        id: request.id, revision: access.revision, sequence: 0,
+        outcome: .paused, message: message)
+    case .unavailable(let message):
+      result = WindowControlResult(
+        id: request.id, revision: access.revision, sequence: 0,
+        outcome: .unavailable, message: message)
+    }
+    let key = WindowControlResult(
+      id: result.id, revision: result.revision, sequence: 0,
+      outcome: result.outcome, message: result.message)
+    guard key != lastReportedControl else { return }
+    lastReportedControl = key
+    controlStatus = result
+    try? channel.send(.controlStatus, result)
   }
   private func observeActivation() {
     guard activationObservers.isEmpty else { return }

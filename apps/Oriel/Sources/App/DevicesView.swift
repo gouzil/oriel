@@ -76,6 +76,16 @@ struct DevicesView: View {
       Button("配对码不一致") { model.end(.mismatch) }
         .disabled(model.phase == .offered || model.phase == .committing)
     case .paired, .closing: ProgressView().controlSize(.small)
+    case .reconnecting:
+      Text(model.notice)
+      if model.side == .source {
+        Button("停止共享并结束", role: .destructive) { model.endReconnect() }
+      } else {
+        HStack {
+          Button("立即重试") { model.retryReconnectNow() }
+          Button("结束重连", role: .destructive) { model.endReconnect() }
+        }
+      }
     case .hosting, .viewing:
       LabeledContent("加密直连") {
         Text(model.endpoints).font(.caption.monospaced()).textSelection(.enabled)
@@ -104,6 +114,8 @@ struct DevicesView: View {
         }
         if let problem = model.videoProblem {
           Text(problem).foregroundStyle(.red)
+        } else if let control = model.controlStatus, control.outcome != .applied {
+          Text(control.message).font(.caption).foregroundStyle(.secondary)
         } else if let stats = model.videoStats {
           Text(stats.summary).font(.caption).foregroundStyle(.secondary)
         } else {
@@ -212,6 +224,8 @@ private struct SourceView: View {
         }
         if let problem = host.videoProblem {
           Text(problem).foregroundStyle(.red)
+        } else if let control = host.controlStatus, control.outcome != .applied {
+          Text(control.message).font(.caption).foregroundStyle(.secondary)
         } else if let stats = host.videoStats {
           Text(stats.summary).font(.caption).foregroundStyle(.secondary)
         } else {

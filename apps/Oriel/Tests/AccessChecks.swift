@@ -42,6 +42,24 @@ private final class FixtureVideoWindows: WindowSource {
   }
 }
 
+@MainActor
+private final class FixtureControlWindows: WindowSource {
+  var permissions = Permissions(recording: true, accessibility: true)
+  private(set) var events: [WindowControlEvent] = []
+
+  func windows() async throws -> [WindowEntry] { [.init(id: "A", title: "Controlled fixture")] }
+  func preview(_ id: String) async throws -> Data { Data("Synthetic \(id)".utf8) }
+  func capture(_ id: String) async throws -> SCWindow { throw SharingError.unavailable }
+  func prepareControl(_ id: String) async throws {}
+  func controlAvailability(_ id: String) async -> WindowControlAvailability { .available }
+  func performControl(_ event: WindowControlEvent) async -> WindowControlResult {
+    events.append(event)
+    return WindowControlResult(
+      id: event.id, revision: event.revision, sequence: event.sequence,
+      outcome: .applied, message: "已执行")
+  }
+}
+
 /// Marks the start of an ordinary approval save, letting the test assert
 /// retirement precedes even a potentially slow write while the link survives.
 @MainActor
@@ -115,6 +133,22 @@ private enum AccessChecks {
       try checkScopedVideoSchema()
       return
     }
+    if args.dropFirst() == ["--check-window-control-schema"] {
+      try checkWindowControlSchema()
+      return
+    }
+    if args.dropFirst() == ["--check-window-control-gate"] {
+      checkWindowControlGate()
+      return
+    }
+    if args.dropFirst() == ["--check-reconnect-backoff"] {
+      checkReconnectBackoff()
+      return
+    }
+    if args.dropFirst() == ["--check-window-control-loopback"] {
+      try await checkWindowControlLoopback()
+      return
+    }
     if args.dropFirst() == ["--check-scoped-video-gate"] {
       checkScopedVideoSendGate()
       return
@@ -156,6 +190,7 @@ private enum AccessChecks {
             "pending": access?.windows.filter(\.controlRequested).map(\.id) ?? [],
             "control": access?.windows.filter(\.control).map(\.id) ?? [],
             "operation": model.operationResult?.rawValue ?? "",
+            "connections": model.connectionCount,
             "retiredBeforeSave": probe.checked,
             "nearby": discovery.machines.map(\.name), "discoveryError": discovery.problem ?? "",
           ]
@@ -204,6 +239,8 @@ private enum AccessChecks {
           discovery.stop()
           try reply(["ok": true])
           return
+        case "drop":
+          model.dropLinkForTesting()
         default: throw SharingError.invalidMessage
         }
         try reply(["ok": true])
@@ -369,16 +406,160 @@ private enum AccessChecks {
     print("PASS  start, status and stop preserve the same scoped window and stream")
   }
 
+  private static func checkWindowControlSchema() throws {
+    let codec = JSONEncoder()
+    let decode = JSONDecoder()
+    let click = WindowControlEvent(
+      id: "A", revision: 9, sequence: 3, action: .click, focused: true, x: 0.25, y: 0.75)
+    let clickCopy = try decode.decode(WindowControlEvent.self, from: codec.encode(click))
+    precondition(clickCopy == click)
+    let resize = WindowControlEvent(
+      id: "A", revision: 9, sequence: 4, action: .resize, focused: true,
+      width: 1280, height: 720)
+    let resizeCopy = try decode.decode(WindowControlEvent.self, from: codec.encode(resize))
+    precondition(resizeCopy == resize && resizeCopy.width == 1280 && resizeCopy.height == 720)
+    let result = WindowControlResult(
+      id: "A", revision: 9, sequence: 4, outcome: .applied, message: "窗口尺寸已同步",
+      width: 1280, height: 720)
+    let resultCopy = try decode.decode(WindowControlResult.self, from: codec.encode(result))
+    precondition(resultCopy == result)
+    print("PASS  control events preserve focus, coordinates, resize and outcomes")
+  }
+
+  private static func checkWindowControlGate() {
+    var state = WindowControlState()
+    func event(
+      _ sequence: UInt64, _ action: WindowControlAction, focused: Bool
+    ) -> WindowControlEvent {
+      WindowControlEvent(
+        id: "A", revision: 1, sequence: sequence, action: action, focused: focused,
+        x: action == .click ? 0.5 : nil, y: action == .click ? 0.5 : nil)
+    }
+    precondition(state.accept(event(1, .focus, focused: true)) == nil)
+    precondition(state.focused)
+    precondition(state.accept(event(2, .click, focused: true)) == nil)
+    precondition(state.accept(event(2, .click, focused: true))?.outcome == .denied)
+    precondition(state.accept(event(3, .click, focused: false))?.outcome == .paused)
+    precondition(state.accept(event(4, .focus, focused: false)) == nil && !state.focused)
+    precondition(state.accept(event(5, .click, focused: true))?.outcome == .paused)
+    precondition(state.accept(event(6, .focus, focused: true)) == nil && state.focused)
+    precondition(state.accept(event(7, .click, focused: true)) == nil)
+    state.reset()
+    precondition(!state.focused && state.accept(event(1, .focus, focused: true)) == nil)
+    print("PASS  control events reject replays and stay read-only without receiver focus")
+  }
+
+  private static func checkReconnectBackoff() {
+    var backoff = ReconnectBackoff()
+    precondition((1...7).map { _ in backoff.next() } == [250, 500, 1000, 2000, 4000, 5000, 5000])
+    backoff.reset()
+    precondition(backoff.next() == 250)
+    print("PASS  reconnect backoff grows to five seconds and resets after a stable session")
+  }
+
+  @MainActor private static func checkWindowControlLoopback() async throws {
+    let sourceStore = try DeviceStore(data: nil) { _ in }
+    let viewerStore = try DeviceStore(data: nil) { _ in }
+    let listener = try await LocalTransport(identity: sourceStore.saved.identity, address: "[::1]:0")
+    defer { listener.stop() }
+    let dialer = try await LocalTransport(identity: viewerStore.saved.identity, address: "[::1]:0")
+    defer { dialer.stop() }
+    let target = try DiscoveredMac(
+      name: "Synthetic control source", certificate: sourceStore.saved.identity.certificate,
+      addresses: ["[::1]:\(listener.port)"])
+    async let accepted = listener.accept()
+    let viewer = try await dialer.connect(to: target)
+    defer { viewer.close() }
+    try viewer.send(
+      .hello, Hello(name: "Synthetic viewer", purpose: .resume,
+                    features: [.scopedWindowVideo, .windowControl]))
+    let source = try await accepted
+    defer { source.close() }
+    let (hello, _) = try await source.receive()
+    precondition(hello == MessageKind.hello.rawValue)
+    try sourceStore.update {
+      $0[source.peerPin] = PeerTrust(
+        name: "Synthetic viewer", approvedViewer: true, allowedWindows: ["A"])
+    }
+    let windows = FixtureControlWindows()
+    let session = SourceSession(
+      channel: source, features: [.scopedWindowVideo, .windowControl, .controlRequests],
+      store: sourceStore, source: windows
+    ) { error in preconditionFailure("Unexpected control source failure: \(error)") }
+    defer { session.stop() }
+    try session.start()
+    for _ in 0..<2 {
+      let (raw, _) = try await viewer.receive()
+      precondition(raw == MessageKind.access.rawValue)
+    }
+    guard let initial = session.access else { preconditionFailure("Missing control access") }
+    try session.receive(.controlRequest, request: .init(id: "A", revision: initial.revision))
+    let (requestRaw, _) = try await viewer.receive()
+    precondition(requestRaw == MessageKind.access.rawValue)
+    session.allowControl("A", allow: true)
+    let (grantRaw, _) = try await viewer.receive()
+    precondition(grantRaw == MessageKind.access.rawValue)
+    guard let access = session.access, access.windows.first?.control == true else {
+      preconditionFailure("Missing granted control access")
+    }
+    session.activateControlForTesting(
+      ScopedVideoRequest(id: "A", revision: access.revision, stream: 1))
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+    func send(_ event: WindowControlEvent) async throws -> WindowControlResult {
+      try await session.receiveControl(
+        event.action == .resize ? .resize : .input, body: encoder.encode(event))
+      let (raw, body) = try await viewer.receive()
+      precondition(raw == MessageKind.operationResult.rawValue)
+      return try decoder.decode(WindowControlResult.self, from: body)
+    }
+    var sequence: UInt64 = 0
+    func event(
+      _ action: WindowControlAction, focused: Bool = true,
+      x: Double? = nil, y: Double? = nil, width: Double? = nil, height: Double? = nil
+    ) -> WindowControlEvent {
+      sequence += 1
+      return WindowControlEvent(
+        id: "A", revision: access.revision, sequence: sequence, action: action,
+        focused: focused, x: x, y: y, width: width, height: height)
+    }
+    let focusResult = try await send(event(.focus))
+    precondition(focusResult.outcome == .applied)
+    let clickResult = try await send(event(.click, x: 0.5, y: 0.5))
+    precondition(clickResult.outcome == .applied)
+    let resizeResult = try await send(event(.resize, width: 800, height: 600))
+    precondition(resizeResult.outcome == .applied)
+    let blurResult = try await send(event(.focus, focused: false))
+    precondition(blurResult.outcome == .paused)
+    let pausedClick = try await send(event(.click, x: 0.5, y: 0.5))
+    precondition(pausedClick.outcome == .paused)
+    precondition(windows.events.map(\.action) == [.click, .resize])
+    let refocus = try await send(event(.focus))
+    precondition(refocus.outcome == .applied)
+    let resumedClick = try await send(event(.click, x: 0.5, y: 0.5))
+    precondition(resumedClick.outcome == .applied)
+    let replay = event(.click, x: 0.5, y: 0.5)
+    let firstReplay = try await send(replay)
+    precondition(firstReplay.outcome == .applied)
+    let secondReplay = try await send(replay)
+    precondition(secondReplay.outcome == .denied)
+    precondition(windows.events.count == 4)
+    print("PASS  control loopback applies click and resize, pauses without focus and rejects replays")
+  }
+
   private static func checkScopedVideoCompatibility() {
     let legacy = SessionFeatures(rawValue: 1 << 10)
     precondition(SessionFeatures.supported.intersection([legacy, .jpegPreview]) == [.jpegPreview],
                  "Legacy continuous video must not be negotiated without a scoped-frame identity")
     precondition(SessionFeatures.scopedWindowVideo.rawValue == 1 << 11)
+    precondition(SessionFeatures.windowControl.rawValue == 1 << 12)
     let capable = SessionFeatures.available(canExcludeChildWindows: true)
     let staticOnly = SessionFeatures.available(canExcludeChildWindows: false)
     precondition(capable.intersection([.scopedWindowVideo, .jpegPreview])
                    == [.scopedWindowVideo, .jpegPreview])
+    precondition(capable.contains(.windowControl))
     precondition(staticOnly.intersection([.scopedWindowVideo, .jpegPreview]) == [.jpegPreview])
+    precondition(!staticOnly.contains(.windowControl))
     if #available(macOS 14.2, *) { precondition(SessionFeatures.supported == capable) }
     else { precondition(SessionFeatures.supported == staticOnly) }
     print("PASS  older peers keep static preview; scoped video also requires macOS 14.2+")

@@ -1,6 +1,6 @@
 # Oriel 局域网配对
 
-在两台运行 macOS 14 或更高版本的 Mac 上打开 Oriel。接收机可以查看源机单独允许的窗口标题和静态预览。源机可在连接期间逐窗授予或撤回控制权。单窗口连续画面由 ORIE-4 实现（[PR #4](https://github.com/gouzil/oriel/pull/4)，已合并；两台物理 Mac 的画质仍待实测）；实际输入和改窗仍由 ORIE-5 接入。
+在两台运行 macOS 14 或更高版本的 Mac 上打开 Oriel。接收机可以查看源机单独允许的窗口标题、静态预览和单窗口连续画面；源机可在连接期间逐窗授予或撤回控制权。单窗口画面由 ORIE-4 实现（[PR #4](https://github.com/gouzil/oriel/pull/4)，已合并；两台物理 Mac 的画质仍待实测），输入、改窗与断线恢复由 ORIE-5 接入（物理双机 Safari/TCC 验收仍待完成）。
 
 ## 运行
 
@@ -60,6 +60,12 @@ scripts/preview-picker.sh --render build/picker-images
 
 会话隔离基线已通过 Rust 7 项、Swift 测试构建、正常合成回环和配对回归，且构建产物通过严格签名校验。Mac mini 与隔离 macOS 来宾已通过单窗口 A/B、停止和撤销验收；仍未进行两台物理 Mac 的画质实测。参见[画质验收矩阵与证据规范](../../docs/oriel-quality-validation.md)。
 
+## 窗口控制与断线恢复
+
+控制权默认关闭。接收机对获准窗口请求控制、源机在辅助功能可用时逐窗批准后，投送窗口成为键盘焦点时会发送带序号和授权版本的点击、拖动、滚动与 `⌘F`；拖动接收窗框会同步设置源窗尺寸并刷新采集配置。源端每次处理前复核设备指纹、窗口实例、当前授权、辅助功能、窗口可见性和目标焦点，接收窗失焦或目标被遮挡时只读降级。
+
+控制连接中断时，接收窗保留窗框并显示「正在重连」，可立即重试或结束；源机显示等待接收端重连并可停止共享。重连采用 250 ms 起步、最高 5 秒的指数退避，稳定显示 5 秒后重置；新会话重新验证设备指纹、窗口实例和当前授权，并丢弃旧连接帧与旧输入队列。合成回环、事件序号/焦点门禁和断线重连已通过自动检查；真实双机 Safari、TCC 撤权和 50 ms 回显性能仍按验收表单独记录。
+
 ## 双机验收
 
 「附近的 Mac」中，「已批准为接收机」表示本机已批准对方接收。若本机也想接收对方的窗口，仍需点「请求配对」并由对方批准。双方均已批准后显示「已双向配对」。
@@ -99,6 +105,8 @@ build/video-metrics-checks
 build/video-quality-checks
 build/source-scope-checks
 build/viewer-scope-checks
+build/access-checks --check-window-control-loopback
+build/access-checks --check-reconnect-backoff
 ```
 
 以下检查涉及钥匙串或本地配对，请在专用测试环境中单独运行：

@@ -116,6 +116,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   // Capture samples, encoder lifetime and active profile are serial.
   private var stopped = false
   private var profile: (fps: Int, bitrate: Int)
+  private var captureSize: CGSize
   // SCStream, the pending start and the timer are main-actor owned.
   private var cancelled = false
   private var ownerIsActive: Bool {
@@ -142,6 +143,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     self.profile = quality.profile(active: AutoQualityPolicy.ownerIsActive(
       frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
       ownerPID: ownerPID))
+    self.captureSize = window.frame.size
     super.init()
   }
 
@@ -190,6 +192,22 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     enqueueQuality(for: quality.profile(active: ownerIsActive))
   }
 
+  @MainActor func windowDidResize(width: Double, height: Double) {
+    let size = CGSize(width: width, height: height)
+    guard size.width > 0, size.height > 0, !cancelled else { return }
+    captureSize = size
+    sampleQueue.async { [self] in
+      encoder?.invalidate()
+      encoder = nil
+    }
+    let fps = sampleQueue.sync { profile.fps }
+    let configuration = makeConfiguration(fps: fps)
+    Task { [weak self] in
+      guard let self, let stream = self.stream, self.stream === stream else { return }
+      _ = try? await stream.updateConfiguration(configuration)
+    }
+  }
+
   @MainActor private func enqueueQuality(for profile: (fps: Int, bitrate: Int)) {
     guard !cancelled else { return }
     qualityQueue.select(QualityTarget(profile))
@@ -231,8 +249,8 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
   @MainActor private func makeConfiguration(fps: Int) -> SCStreamConfiguration {
     let scale = NSScreen.main?.backingScaleFactor ?? 2
-    let width = min(2560, max(320, Int(window.frame.width * scale)))
-    let height = min(1600, max(200, Int(window.frame.height * scale)))
+    let width = min(2560, max(320, Int(captureSize.width * scale)))
+    let height = min(1600, max(200, Int(captureSize.height * scale)))
     let configuration = SCStreamConfiguration()
     configuration.width = width
     configuration.height = height
