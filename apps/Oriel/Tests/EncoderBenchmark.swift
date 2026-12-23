@@ -229,6 +229,70 @@ func runEncoderSlots() {
   }
 }
 
+struct ConcurrentConfig {
+  let streams: Int
+  let fps: Int
+  let bitrate: Int
+  let seconds: Int
+}
+
+func runConcurrent(_ config: ConcurrentConfig, frames: [CVPixelBuffer]) {
+  let label = "concurrent\(config.streams)"
+  let lock = NSLock()
+  var counts = Array(repeating: 0, count: config.streams)
+  var bytes = Array(repeating: 0, count: config.streams)
+  let encoders = (0..<config.streams).map { index in
+    VideoEncoder(
+      width: width, height: height, profile: (config.fps, config.bitrate),
+      send: { _, _, _ in },
+      onEncoded: { _, byteCount in
+        lock.withLock {
+          counts[index] += 1
+          bytes[index] += byteCount
+        }
+      })
+  }
+  var invalidated = false
+  defer {
+    if !invalidated {
+      encoders.forEach { $0.invalidate() }
+    }
+  }
+  let available = encoders.filter(\.isAvailable).count
+  for (index, encoder) in encoders.enumerated() {
+    probe.add(
+      "\(label)\tcreate\t\(index + 1)\t\(encoder.benchmarkCreateStatus.map(String.init) ?? "-")"
+        + "\t\(encoder.benchmarkPrepareStatus.map(String.init) ?? "-")")
+  }
+  probe.add("\(label)\tconfig\t\(config.streams)\t\(config.fps)\t\(config.bitrate)\t\(config.seconds)\t\(available)")
+  guard available == config.streams else { return }
+
+  let scale = 60
+  let step = scale / config.fps
+  let totalTicks = config.seconds * scale
+  let start = DispatchTime.now().uptimeNanoseconds + 300_000_000
+  for tick in stride(from: 0, to: totalTicks, by: step) {
+    waitUntil(start + UInt64(tick) * 1_000_000_000 / UInt64(scale))
+    let frame = frames[(tick / step) % frames.count]
+    for encoder in encoders {
+      encoder.encode(frame, pts: CMTime(value: Int64(tick), timescale: CMTimeScale(scale)))
+    }
+  }
+  waitUntil(start + UInt64(totalTicks) * 1_000_000_000 / UInt64(scale))
+  let drainStart = DispatchTime.now().uptimeNanoseconds
+  encoders.forEach { $0.invalidate() }
+  invalidated = true
+  let drainEnd = DispatchTime.now().uptimeNanoseconds
+  let snapshot = lock.withLock { (counts, bytes) }
+  let expected = config.fps * config.seconds
+  let minimum = snapshot.0.min() ?? 0
+  let maximum = snapshot.0.max() ?? 0
+  let totalMbps = Double(snapshot.1.reduce(0, +)) * 8 / Double(config.seconds) / 1_000_000
+  probe.add(
+    "\(label)\tresult\t\(config.streams)\t\(config.fps)\t\(expected)\t\(snapshot.0.reduce(0, +))"
+      + "\t\(minimum)\t\(maximum)\t\(String(format: "%.2f", totalMbps))\t\(drainEnd - drainStart)")
+}
+
 @main enum EncoderBenchmark {
   static func main() {
     do {
@@ -238,6 +302,20 @@ func runEncoderSlots() {
       if modes == ["--encoder-slots"] {
         guard !args.contains("--reverse") else { throw ProbeError.flags }
         runEncoderSlots()
+        for row in probe.snapshot() { print(row) }
+        return
+      }
+      if modes == ["--concurrent-ladder"] {
+        guard !args.contains("--reverse") else { throw ProbeError.flags }
+        let pool = try makePool()
+        let ring = try (0..<4).map { try frame(pool, tick: $0 * 17) }
+        let configs = [
+          ConcurrentConfig(streams: 1, fps: 60, bitrate: 10_000_000, seconds: 3),
+          ConcurrentConfig(streams: 2, fps: 60, bitrate: 10_000_000, seconds: 3),
+          ConcurrentConfig(streams: 5, fps: 30, bitrate: 6_000_000, seconds: 3),
+          ConcurrentConfig(streams: 10, fps: 15, bitrate: 3_000_000, seconds: 3),
+        ]
+        for config in configs { runConcurrent(config, frames: ring) }
         for row in probe.snapshot() { print(row) }
         return
       }

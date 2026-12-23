@@ -28,7 +28,7 @@
 - 配对回环与 Bonjour 各 8 项检查通过。
 - 接收端解码状态机 9/9，包括真实 HEVC 解码对照。
 - 选择器、指标口径、画质队列、源/接收 scope 状态检查通过。
-- 多窗口回环、FEC 单分片恢复、旧对端兼容、并发配额/降档检查通过；M4 1–16 路 640×360 预创建扫描通过。
+- 多窗口回环、FEC 单分片恢复、旧对端兼容、并发配额/降档检查通过；M4 1–16 路 640×360 预创建扫描和 1/2/5/10 路 1080p 合成编码阶梯全部按计划交付。
 - 1080p 合成编码器 60 fps 与 1 fps 各 30 分钟长稳通过。
 - 根目录使用说明与截图见根目录 `README.md`；画质证据见 `docs/oriel-quality-validation.md`。
 
@@ -67,6 +67,7 @@ scripts/preview-picker.sh --test
 # 可选：编码器并发槽位扫描（640×360、15 fps）
 scripts/build-app.sh --benchmark-encoder
 build/oriel-encoder-benchmark --encoder-slots
+build/oriel-encoder-benchmark --concurrent-ladder
 
 # 配对、授权与 Bonjour 回归
 python3 scripts/check-pairing.py
