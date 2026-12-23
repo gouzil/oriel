@@ -97,6 +97,8 @@ cargo test --locked --manifest-path crates/oriel-core/Cargo.toml
 scripts/build-app.sh --test
 build/video-metrics-checks
 build/video-quality-checks
+build/source-scope-checks
+build/viewer-scope-checks
 ```
 
 以下检查涉及钥匙串或本地配对，请在专用测试环境中单独运行：

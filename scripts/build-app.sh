@@ -39,6 +39,7 @@ fi
 "${compiler[@]}" "${common[@]}" "$src/App/LiveWindowPicker.swift" \
     "$src/App/OrielApp.swift" "$src/App/DevicesView.swift" -o "$app/MacOS/Oriel"
 cp apps/Oriel/Info.plist "$app/Info.plist"
+dot_clean -m "$root/build/Oriel.app"
 codesign --force --sign "${CODE_SIGN_IDENTITY:--}" "$root/build/Oriel.app"
 echo "Built build/Oriel.app"
 
@@ -50,4 +51,8 @@ if [[ ${1:-} == --test ]]; then
         apps/Oriel/Tests/VideoMetricsChecks.swift -o build/video-metrics-checks
     xcrun swiftc -swift-version 5 -parse-as-library "$src/Sharing/VideoQualityQueue.swift" \
         apps/Oriel/Tests/VideoQualityChecks.swift -o build/video-quality-checks
+    xcrun swiftc -swift-version 5 -parse-as-library "$src/Sharing/ScopedVideoState.swift" \
+        apps/Oriel/Tests/SourceScopeChecks.swift -o build/source-scope-checks
+    xcrun swiftc -swift-version 5 -parse-as-library "$src/Sharing/ScopedVideoState.swift" \
+        apps/Oriel/Tests/ViewerScopeChecks.swift -o build/viewer-scope-checks
 fi

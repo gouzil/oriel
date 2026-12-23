@@ -1,4 +1,6 @@
 /build/
 /crates/oriel-core/target/
 .DS_Store
+._*
+.AppleDouble/
 /oriel-devices.json
