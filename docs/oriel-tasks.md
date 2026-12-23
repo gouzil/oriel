@@ -20,7 +20,7 @@
 | ORIE-8 | 在选择器 PR 中展示 Apps 和 Recent 截图 | done | [#2](https://github.com/gouzil/oriel/pull/2) | 两张实际渲染截图已内嵌。 | 无 |
 | ORIE-4 | 选择器与单窗口画面 | in progress | [#4](https://github.com/gouzil/oriel/pull/4)、[#10](https://github.com/gouzil/oriel/pull/10)、[#11](https://github.com/gouzil/oriel/pull/11)、[#12](https://github.com/gouzil/oriel/pull/12) | 单窗口 ScreenCaptureKit → HEVC → QUIC datagram → VideoToolbox 链路、隔离来宾 A/B 授权验收、解码恢复、队列检查与 1080p 编码基准已合并；自动档按共享窗口拥有者是否在前台选择档位。 | 两台物理 Mac 的 15/30/60/自动档 3×60 秒矩阵、可见画面与截图；逐帧复制/分配与队列剖析；完整 ORIE-4 验收。 |
 | ORIE-5 | 窗口控制与断线恢复 | in progress | — | 输入/改窗协议、AX/CGEvent 投递、焦点与授权门禁、只读降级、250 ms–5 s 退避重连、旧队列清理和合成回环检查已实现。 | 物理双机 Safari 正例与反例、TCC 撤权、遮挡/Space 录像、断网恢复和输入到回显 p95 验收。 |
-| ORIE-6 | 多窗口与弱网优化 | in progress | [#17](https://github.com/gouzil/oriel/pull/17) | 源/接收端按 stream 独立管理画面、控制焦点、统计、重连与编码器；支持多窗口、单分片 XOR FEC、内存分级并发配额、3 路起自动降档与编码器创建失败拒开；回环、单测和 1–16 路预创建扫描通过。 | 1/2/5/10 路物理双机并发与前后台档位、0/1/5% 丢包、100→10 Mbps 阶跃与 FEC 开关对比；端到端弱网调优。 |
+| ORIE-6 | 多窗口与弱网优化 | in progress | [#17](https://github.com/gouzil/oriel/pull/17)、[#18](https://github.com/gouzil/oriel/pull/18)、[#19](https://github.com/gouzil/oriel/pull/19) | 源/接收端按 stream 独立管理画面、控制焦点、统计、重连与编码器；支持多窗口、单分片 XOR FEC、内存分级并发配额、3 路起自动降档与编码器创建失败拒开；回环、单测和 1–16 路预创建扫描通过。 | 1/2/5/10 路物理双机并发与前后台档位、0/1/5% 丢包、100→10 Mbps 阶跃与 FEC 开关对比；端到端弱网调优。 |
 
 ## 已完成的基础验证
 
@@ -82,5 +82,5 @@ swift test --disable-xctest -Xswiftc -plugin-path \
 ## Pull Requests
 
 - PR #1–#16 已合并；其中 #10–#13 补齐了画质检查接线、编码器基准、解码恢复与根目录 README，#14–#16 同步任务/检查接线、修复自动档并接入窗口控制与断线恢复。
-- PR #17 实现 ORIE-6 的多窗口、FEC、并发配额与自动降档，并保持旧对端兼容。
+- PR #17 实现 ORIE-6 的多窗口、FEC、并发配额与自动降档，并保持旧对端兼容；PR #18 增加 0/1/5% 分片丢失模拟，PR #19 增加 1/2/5/10 路 1080p 合成编码阶梯。
 - 合并或验收完成后继续同步本文件与 `apps/Oriel/README.md`。
