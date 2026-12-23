@@ -44,6 +44,11 @@ struct LiveWindowPicker: View {
           } else {
             Text("连接中…").font(.caption).foregroundStyle(.secondary)
           }
+          if model.features.contains(.videoFEC) {
+            Toggle("弱网纠错（FEC，新窗口生效）", isOn: $model.videoFEC)
+              .toggleStyle(.switch)
+              .controlSize(.small)
+          }
         }.padding(.horizontal, 16).padding(.vertical, 8)
       } else if let selected, let preview = model.preview,
                 preview.request.id == selected.id.windowID,

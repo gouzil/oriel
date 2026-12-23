@@ -154,10 +154,27 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     let configuration = makeConfiguration(fps: fps)
     let filter = SCContentFilter(desktopIndependentWindow: window)
     let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-    try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-    try await stream.startCapture()
+    let encoder = VideoEncoder(
+      width: configuration.width, height: configuration.height, profile: profile, send: send,
+      onEncoded: { [weak self] millis, byteCount in self?.record(millis, byteCount) })
+    guard encoder.isAvailable else { throw SharingError.encoderUnavailable }
+    sampleQueue.sync { self.encoder = encoder }
+    do {
+      try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+      try await stream.startCapture()
+    } catch {
+      sampleQueue.async { [self] in
+        self.encoder?.invalidate()
+        self.encoder = nil
+      }
+      throw error
+    }
     guard !cancelled, !Task.isCancelled else {
       try? await stream.stopCapture()
+      sampleQueue.async { [self] in
+        self.encoder?.invalidate()
+        self.encoder = nil
+      }
       throw CancellationError()
     }
     self.stream = stream
@@ -283,10 +300,16 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       let buffer = CMSampleBufferGetImageBuffer(sampleBuffer)
     else { return }
     if encoder == nil {
-      encoder = VideoEncoder(
+      let created = VideoEncoder(
         width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
         profile: profile, send: send,
         onEncoded: { [weak self] millis, byteCount in self?.record(millis, byteCount) })
+      guard created.isAvailable else {
+        stopped = true
+        failed(SharingError.encoderUnavailable.localizedDescription)
+        return
+      }
+      encoder = created
       DispatchQueue.main.async { [weak self] in self?.applyNextQuality() }
     }
     encoder?.encode(buffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
@@ -413,6 +436,7 @@ final class VideoEncoder {
   }
 
   var pixelSize: (width: Int, height: Int) { (width, height) }
+  var isAvailable: Bool { session != nil }
 
   func update(profile: (fps: Int, bitrate: Int)) -> Bool {
     guard let session else { return false }

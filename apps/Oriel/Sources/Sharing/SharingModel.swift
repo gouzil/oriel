@@ -29,28 +29,36 @@ final class SharingModel: ObservableObject {
   @Published private(set) var preview: WindowPreview?
   @Published private(set) var operationResult: OperationResult?
   @Published private(set) var watchingTitle: String?
+  @Published private(set) var watchedCount = 0
   @Published private(set) var viewerStats: VideoMetrics?
   @Published private(set) var viewerProblem: String?
   @Published private(set) var controlStatus: WindowControlResult?
   @Published var quality = VideoQuality.auto {
     didSet { host?.setVideoQuality(quality) }
   }
+  @Published var videoFEC = false
   private(set) var features: SessionFeatures = []
   private var requestedPreview: WindowRequest?
-  private var viewerWindow: ViewerWindow?
-  private var watchingID: String?
   private var receiverStarted = false
   private var videoLink = UUID()
-  private var videoScope = ScopedVideoState()
-  private var watchingStream: UInt64?
+  private var videoScope = ScopedVideoState(concurrent: true)
   private var nextStream: UInt64 = 0
-  private var pendingKeyframe: ReceivedFrame?
-  private var videoDeadline: Task<Void, Never>?
+  private struct WatchedViewer {
+    let id: String
+    let title: String
+    let stream: UInt64
+    let window: ViewerWindow
+  }
+  private var watched: [UInt64: WatchedViewer] = [:]
+  private var pendingKeyframes: [UInt64: ReceivedFrame] = [:]
+  private var videoDeadlines: [UInt64: Task<Void, Never>] = [:]
+  private var viewerStatsByStream: [UInt64: VideoMetrics] = [:]
+  private var viewerProblemsByStream: [UInt64: String] = [:]
+  private var controlStatusesByStream: [UInt64: WindowControlResult] = [:]
   private var nextControlSequence: UInt64 = 0
   private struct ReconnectContext {
     let target: DiscoveredMac
-    let windowID: String?
-    let windowTitle: String?
+    let windows: [String: String]
   }
   private var reconnectContext: ReconnectContext?
   private var reconnectTask: Task<Void, Never>?
@@ -58,10 +66,18 @@ final class SharingModel: ObservableObject {
   private var reconnectBackoff = ReconnectBackoff()
   private var reconnectAwaitingAccess = false
   private var reconnectPeerPin: String?
+  private struct ReconnectWindow {
+    let title: String
+    let window: ViewerWindow
+  }
+  private var reconnectWindows: [String: ReconnectWindow] = [:]
   private(set) var connectionCount = 0
 
-  var isWatching: Bool { watchingTitle != nil }
-  var watchingWindow: String? { watchingID }
+  var isWatching: Bool { !watched.isEmpty }
+  var watchingWindow: String? { watched.values.max(by: { $0.stream < $1.stream })?.id }
+  func isWatching(window id: String) -> Bool {
+    watched.values.contains { $0.id == id }
+  }
   var videoStats: VideoMetrics? {
     side == .viewer ? viewerStats : host?.videoStats
   }
@@ -149,6 +165,7 @@ final class SharingModel: ObservableObject {
     channel = link
     videoLink = UUID()
     videoScope.replaceConnection(videoLink)
+    receiverStarted = false
     nextStream = 0
     phase = .hello
     armDeadline(seconds: 8)
@@ -182,11 +199,10 @@ final class SharingModel: ObservableObject {
             channel?.close()
             channel = nil
             receiverStarted = false
-            pendingKeyframe = nil
             videoScope.replaceConnection(nil)
             phase = .reconnecting
             notice = "连接中断，正在重连…"
-            viewerWindow?.beginReconnecting()
+            markReconnectWindowsReconnecting()
             ensureReconnectLoop()
           }
           return
@@ -351,26 +367,25 @@ final class SharingModel: ObservableObject {
     case (.viewer, .viewing, .videoStarted):
       guard features.contains(.scopedWindowVideo) else { return }
       let status = try decoder.decode(ScopedVideoStatus.self, from: body)
-      guard status.id == watchingID, status.stream == watchingStream,
+      guard let session = watched[status.stream], session.id == status.id,
             videoScope.acceptStarted(connection: videoLink, stream: status.stream, ok: status.ok)
       else { return }
       if status.ok {
-        if let frame = pendingKeyframe {
-          pendingKeyframe = nil
+        if let frame = pendingKeyframes.removeValue(forKey: status.stream) {
           receiveVideo(frame, from: videoLink)
         }
       } else {
-        viewerProblem = status.message
+        viewerProblemsByStream[status.stream] = status.message
         notice = status.message
-        retireViewer(notifySource: false)
+        stopViewer(stream: status.stream, notifySource: false)
       }
     case (.viewer, .viewing, .videoStop):
       guard features.contains(.scopedWindowVideo) else { return }
       let stop = try decoder.decode(ScopedVideoStop.self, from: body)
-      guard stop.id == watchingID, stop.stream == watchingStream else { return }
+      guard let session = watched[stop.stream], session.id == stop.id else { return }
       notice = stop.reason ?? "来源已停止共享"
-      if let reason = stop.reason { viewerProblem = reason }
-      retireViewer(notifySource: false)
+      if let reason = stop.reason { viewerProblemsByStream[stop.stream] = reason }
+      stopViewer(stream: stop.stream, notifySource: false)
     case (.viewer, .viewing, .access):
       let next = try decoder.decode(AccessSnapshot.self, from: body)
       guard next.revision > (access?.revision ?? 0) else { throw SharingError.invalidMessage }
@@ -382,36 +397,46 @@ final class SharingModel: ObservableObject {
         access = next
         if next.inventoryReady == false { return }
         reconnectAwaitingAccess = false
-        if let context = reconnectContext, let windowID = context.windowID {
-          if features.contains(.scopedWindowVideo),
-            let entry = next.viewableWindows.first(where: { $0.id == windowID }) {
-            resumeReconnectViewer(entry.window)
-          } else {
-            failReconnectViewer("原窗口已更换或不再允许查看")
+        let restoring = !reconnectWindows.isEmpty
+        var resumed = 0
+        for windowID in Array(reconnectWindows.keys) {
+          guard features.contains(.scopedWindowVideo),
+            let entry = next.viewableWindows.first(where: { $0.id == windowID }),
+            let item = reconnectWindows.removeValue(forKey: windowID)
+          else {
+            discardReconnectWindow(windowID)
+            continue
           }
-        } else {
-          reconnectContext = nil
-          notice = ""
-          scheduleStableReset()
-          if let watchingID,
-            let item = next.viewableWindows.first(where: { $0.id == watchingID }) {
-            let authorized = item.control && features.contains(.windowControl)
-            viewerWindow?.updateControl(authorized: authorized, status: controlStatus)
+          if resumeReconnectViewer(item.window, entry: entry.window) {
+            resumed += 1
+          } else {
+            return
           }
         }
+        if restoring && resumed == 0 {
+          failReconnectViewer("原窗口已更换或不再允许查看")
+          return
+        }
+        reconnectContext = nil
+        reconnectWindows.removeAll()
+        notice = ""
         return
       }
-      if let watchingID, !grants.contains(watchingID) {
+      let removed = watched.filter { !grants.contains($0.value.id) }.map(\.key)
+      if !removed.isEmpty {
         notice = "来源已停止共享"
-        retireViewer(notifySource: false)
+        for stream in removed { stopViewer(stream: stream, notifySource: false) }
       }
       access = next
-      if let watchingID, let item = next.viewableWindows.first(where: { $0.id == watchingID }) {
+      for (stream, session) in watched {
+        guard let item = next.viewableWindows.first(where: { $0.id == session.id }) else { continue }
         let authorized = item.control && features.contains(.windowControl)
-        viewerWindow?.updateControl(authorized: authorized, status: controlStatus)
-        if authorized, viewerWindow?.isFocused == true { sendFocus(true) }
-        if !authorized { controlStatus = nil }
+        session.window.updateControl(
+          authorized: authorized, status: controlStatusesByStream[stream])
+        if authorized, session.window.isFocused { sendFocus(true, stream: stream) }
+        if !authorized { controlStatusesByStream.removeValue(forKey: stream) }
       }
+      syncWatchSummary()
     case (.viewer, .viewing, .preview):
       let item = try decoder.decode(WindowPreview.self, from: body)
       if requestedPreview?.id == item.request.id,
@@ -426,17 +451,23 @@ final class SharingModel: ObservableObject {
       if features.contains(.windowControl),
         let result = try? decoder.decode(WindowControlResult.self, from: body)
       {
-        guard result.id == watchingID, result.revision == access?.revision else { return }
-        controlStatus = result
-        viewerWindow?.updateControl(authorized: currentControlAuthorized, status: result)
+        guard let session = watched.values.first(where: { $0.id == result.id }),
+          result.revision == access?.revision else { return }
+        controlStatusesByStream[session.stream] = result
+        session.window.updateControl(
+          authorized: controlAuthorized(for: session.stream), status: result)
+        syncWatchSummary()
       } else {
         operationResult = try decoder.decode(OperationResult.self, from: body)
       }
     case (.viewer, .viewing, .controlStatus):
       let result = try decoder.decode(WindowControlResult.self, from: body)
-      guard result.id == watchingID, result.revision == access?.revision else { return }
-      controlStatus = result
-      viewerWindow?.updateControl(authorized: currentControlAuthorized, status: result)
+      guard let session = watched.values.first(where: { $0.id == result.id }),
+        result.revision == access?.revision else { return }
+      controlStatusesByStream[session.stream] = result
+      session.window.updateControl(
+        authorized: controlAuthorized(for: session.stream), status: result)
+      syncWatchSummary()
     default:
       throw SharingError.invalidMessage
     }
@@ -550,20 +581,20 @@ final class SharingModel: ObservableObject {
   }
 
   private func canPresent(connection: UUID, stream: UInt64) -> Bool {
-    phase == .viewing && watchingStream == stream
+    phase == .viewing && watched[stream] != nil
       && videoScope.allowsPresentation(connection: connection, stream: stream)
   }
 
   private func receiveVideo(_ frame: ReceivedFrame, from connection: UUID) {
-    guard phase == .viewing, watchingStream == frame.stream,
+    guard phase == .viewing, let session = watched[frame.stream],
           videoScope.isCurrent(connection: connection, stream: frame.stream)
     else { return }
     if canPresent(connection: connection, stream: frame.stream) {
-      viewerWindow?.receive(frame)
+      session.window.receive(frame)
     } else if frame.keyframe {
       // The datagram can arrive before its reliable start status. Keep at most
       // one keyframe; never decode or show until that exact status succeeds.
-      pendingKeyframe = frame
+      pendingKeyframes[frame.stream] = frame
     }
   }
 
@@ -574,40 +605,41 @@ final class SharingModel: ObservableObject {
           let entry = access.viewableWindows.first(where: { $0.id == id })
     else { return }
     let selectedAt = VideoStatistics.now()
-    retireViewer(notifySource: true)
+    guard !isWatching(window: id) else { return }
+    if !features.contains(.multiWindow) {
+      retireViewer(notifySource: true)
+    }
     guard phase == .viewing, self.channel === channel else { return }
-    viewerProblem = nil
-    viewerStats = nil
-    controlStatus = nil
-    nextControlSequence = 0
     nextStream += 1
     let stream = nextStream
     let connection = videoLink
     guard videoScope.begin(window: id, stream: stream) else { return }
-    watchingStream = stream
-    watchingID = id
-    watchingTitle = "\(entry.window.application) · \(entry.window.windowTitle)"
+    let title = "\(entry.window.application) · \(entry.window.windowTitle)"
     let viewer = ViewerWindow(
       peer: peerName, windowTitle: entry.window.windowTitle, pin: peerPin ?? "",
       selectedAt: selectedAt)
-    viewerWindow = viewer
+    watched[stream] = WatchedViewer(id: id, title: title, stream: stream, window: viewer)
+    viewerProblemsByStream.removeValue(forKey: stream)
+    viewerStatsByStream.removeValue(forKey: stream)
+    controlStatusesByStream.removeValue(forKey: stream)
+    syncWatchSummary()
     configureViewer(viewer, connection: connection, stream: stream)
     viewer.show()
     do {
-      try channel.watchVideo(stream: stream)
-      try channel.send(.videoStart, ScopedVideoRequest(id: id, revision: access.revision, stream: stream))
-      if viewer.isFocused { sendFocus(true) }
-      videoDeadline = Task { [weak self] in
+      try channel.setVideoStreams(Array(watched.keys))
+      try channel.send(.videoStart, scopedVideoRequest(id: id, revision: access.revision, stream: stream))
+      if viewer.isFocused { sendFocus(true, stream: stream) }
+      videoDeadlines[stream] = Task { [weak self] in
         do { try await Task.sleep(for: .seconds(8)) } catch { return }
-        guard let self, self.videoLink == connection, self.watchingStream == stream else { return }
+        guard let self, self.videoLink == connection, self.watched[stream] != nil else { return }
         self.notice = "等待窗口画面超时，可重新选择窗口"
-        self.viewerProblem = self.notice
-        self.retireViewer(notifySource: true)
+        self.viewerProblemsByStream[stream] = self.notice
+        self.stopViewer(stream: stream, notifySource: true)
       }
     } catch {
-      viewerProblem = error.localizedDescription
+      viewerProblemsByStream[stream] = error.localizedDescription
       notice = error.localizedDescription
-      retireViewer(notifySource: true)
+      stopViewer(stream: stream, notifySource: false)
     }
   }
 
@@ -615,65 +647,214 @@ final class SharingModel: ObservableObject {
     viewer.canPresent = { [weak self] in self?.canPresent(connection: connection, stream: stream) == true }
     viewer.onFirstPicture = { [weak self] in
       guard self?.canPresent(connection: connection, stream: stream) == true else { return }
-      self?.videoDeadline?.cancel()
-      self?.videoDeadline = nil
+      self?.videoDeadlines.removeValue(forKey: stream)?.cancel()
       self?.scheduleStableReset()
     }
     viewer.onStats = { [weak self] metrics in
       DispatchQueue.main.async {
         guard self?.canPresent(connection: connection, stream: stream) == true else { return }
-        self?.viewerStats = metrics
+        self?.viewerStatsByStream[stream] = metrics
+        self?.syncWatchSummary()
       }
     }
     viewer.onGesture = { [weak self] action, start, end in
-      self?.sendControl(action, start: start, end: end)
+      self?.sendControl(action, stream: stream, start: start, end: end)
     }
     viewer.onResize = { [weak self] size in
-      guard self?.viewerWindow?.isFocused == true else { return }
-      self?.sendControl(.resize, width: Double(size.width), height: Double(size.height))
+      guard self?.watched[stream]?.window.isFocused == true else { return }
+      self?.sendControl(
+        .resize, stream: stream, width: Double(size.width), height: Double(size.height))
     }
-    viewer.onFocus = { [weak self] focused in self?.sendFocus(focused) }
+    viewer.onFocus = { [weak self] focused in self?.sendFocus(focused, stream: stream) }
     viewer.onRetryReconnect = { [weak self] in self?.retryReconnectNow() }
     viewer.onEndReconnect = { [weak self] in self?.endReconnect() }
-    viewer.updateControl(authorized: currentControlAuthorized, status: controlStatus)
+    viewer.updateControl(
+      authorized: controlAuthorized(for: stream),
+      status: controlStatusesByStream[stream])
     viewer.onClose = { [weak self] in
-      guard self?.videoLink == connection, self?.watchingStream == stream else { return }
-      self?.retireViewer(notifySource: true)
+      guard self?.videoLink == connection, self?.watched[stream] != nil else { return }
+      self?.stopViewer(stream: stream, notifySource: true)
     }
   }
 
-  func stopWatching() { retireViewer(notifySource: true) }
+  func stopWatching() {
+    if reconnectContext != nil {
+      reconnectTask?.cancel()
+      reconnectTask = nil
+      reconnectStableTask?.cancel()
+      reconnectStableTask = nil
+      reconnectContext = nil
+      reconnectAwaitingAccess = false
+      reconnectBackoff.reset()
+      retireViewer(notifySource: false)
+      if channel == nil {
+        reset("已结束重连")
+      } else {
+        phase = .viewing
+        notice = ""
+      }
+    } else {
+      retireViewer(notifySource: true)
+    }
+  }
+
+  func stopWatching(window id: String) {
+    for stream in watched.filter({ $0.value.id == id }).map(\.key) {
+      stopViewer(stream: stream, notifySource: true)
+    }
+    if let item = reconnectWindows.removeValue(forKey: id) {
+      item.window.onClose = nil
+      item.window.close()
+      syncReconnectContextWindows()
+      if reconnectWindows.isEmpty, reconnectContext != nil {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectStableTask?.cancel()
+        reconnectStableTask = nil
+        reconnectContext = nil
+        reconnectAwaitingAccess = false
+        reconnectBackoff.reset()
+        if channel == nil {
+          reset("已结束重连")
+        } else {
+          phase = .viewing
+          notice = ""
+        }
+      }
+    }
+  }
+
+  private func stopViewer(stream: UInt64, notifySource: Bool) {
+    guard let session = watched.removeValue(forKey: stream) else { return }
+    videoDeadlines.removeValue(forKey: stream)?.cancel()
+    pendingKeyframes.removeValue(forKey: stream)
+    viewerStatsByStream.removeValue(forKey: stream)
+    viewerProblemsByStream.removeValue(forKey: stream)
+    controlStatusesByStream.removeValue(forKey: stream)
+    _ = videoScope.acceptStop(connection: videoLink, stream: stream)
+    if notifySource {
+      try? channel?.send(.videoStop, ScopedVideoStop(id: session.id, stream: stream))
+    }
+    try? channel?.setVideoStreams(Array(watched.keys))
+    session.window.onClose = nil
+    session.window.close()
+    syncWatchSummary()
+  }
+
+  private func syncWatchSummary() {
+    watchedCount = watched.count
+    guard let latest = watched.values.max(by: { $0.stream < $1.stream }) else {
+      watchingTitle = nil
+      viewerStats = nil
+      viewerProblem = nil
+      controlStatus = nil
+      return
+    }
+    watchingTitle = watched.count == 1 ? latest.title : "\(watched.count) 个窗口正在观看"
+    viewerStats = viewerStatsByStream[latest.stream]
+    viewerProblem = viewerProblemsByStream[latest.stream]
+    controlStatus = controlStatusesByStream[latest.stream]
+  }
+
+  private func scopedVideoRequest(
+    id: String, revision: UInt64, stream: UInt64
+  ) -> ScopedVideoRequest {
+    ScopedVideoRequest(
+      id: id, revision: revision, stream: stream,
+      fec: videoFEC && features.contains(.videoFEC) ? true : nil)
+  }
 
   private func beginViewerReconnect() {
     guard side == .viewer, let target else {
       reset("连接已断开")
       return
     }
+    detachActiveViewersForReconnect()
     reconnectContext = ReconnectContext(
-      target: target, windowID: watchingID, windowTitle: watchingTitle)
+      target: target, windows: reconnectWindows.mapValues(\.title))
     reconnectAwaitingAccess = false
     reconnectBackoff.reset()
     reconnectStableTask?.cancel()
     reconnectStableTask = nil
-    videoDeadline?.cancel()
-    videoDeadline = nil
     channel?.stopVideo()
     channel?.close()
     channel = nil
     receiverStarted = false
-    pendingKeyframe = nil
     videoScope.replaceConnection(nil)
-    watchingStream = nil
     access = nil
     features = []
     controlStatus = nil
     operationResult = nil
-    viewerProblem = nil
-    viewerStats = nil
     notice = "连接中断，正在重连…"
     phase = .reconnecting
-    viewerWindow?.beginReconnecting()
+    markReconnectWindowsReconnecting()
     ensureReconnectLoop()
+  }
+
+  private func detachActiveViewersForReconnect() {
+    for (stream, session) in watched {
+      videoDeadlines.removeValue(forKey: stream)?.cancel()
+      pendingKeyframes.removeValue(forKey: stream)
+      viewerStatsByStream.removeValue(forKey: stream)
+      viewerProblemsByStream.removeValue(forKey: stream)
+      controlStatusesByStream.removeValue(forKey: stream)
+      _ = videoScope.acceptStop(connection: videoLink, stream: stream)
+      reconnectWindows[session.id] = ReconnectWindow(title: session.title, window: session.window)
+      session.window.onClose = nil
+    }
+    watched.removeAll()
+    videoDeadlines.removeAll()
+    pendingKeyframes.removeAll()
+    viewerStatsByStream.removeAll()
+    viewerProblemsByStream.removeAll()
+    controlStatusesByStream.removeAll()
+    syncWatchSummary()
+    syncReconnectContextWindows()
+  }
+
+  private func syncReconnectContextWindows() {
+    guard let context = reconnectContext else { return }
+    reconnectContext = ReconnectContext(
+      target: context.target, windows: reconnectWindows.mapValues(\.title))
+  }
+
+  private func configureReconnectWindowClose(_ id: String) {
+    guard let item = reconnectWindows[id] else { return }
+    item.window.onRetryReconnect = { [weak self] in self?.retryReconnectNow() }
+    item.window.onEndReconnect = { [weak self] in self?.endReconnect() }
+    item.window.onClose = { [weak self] in self?.closeReconnectWindow(id) }
+  }
+
+  private func markReconnectWindowsReconnecting() {
+    for id in reconnectWindows.keys {
+      configureReconnectWindowClose(id)
+      reconnectWindows[id]?.window.beginReconnecting()
+    }
+  }
+
+  private func discardReconnectWindow(_ id: String) {
+    guard let item = reconnectWindows.removeValue(forKey: id) else { return }
+    item.window.onClose = nil
+    item.window.close()
+    syncReconnectContextWindows()
+  }
+
+  private func closeReconnectWindow(_ id: String) {
+    discardReconnectWindow(id)
+    guard reconnectContext != nil, reconnectWindows.isEmpty, watched.isEmpty else { return }
+    reconnectTask?.cancel()
+    reconnectTask = nil
+    reconnectStableTask?.cancel()
+    reconnectStableTask = nil
+    reconnectContext = nil
+    reconnectAwaitingAccess = false
+    reconnectBackoff.reset()
+    if channel == nil {
+      reset("已结束重连")
+    } else {
+      phase = .viewing
+      notice = ""
+    }
   }
 
   private func beginSourceReconnect(_ pin: String) {
@@ -759,6 +940,7 @@ final class SharingModel: ObservableObject {
     channel = link
     videoLink = UUID()
     videoScope.replaceConnection(videoLink)
+    receiverStarted = false
     nextStream = 0
     nextControlSequence = 0
     features = []
@@ -770,10 +952,10 @@ final class SharingModel: ObservableObject {
     startReceiveLoop(link)
   }
 
-  private func resumeReconnectViewer(_ entry: WindowEntry) {
-    guard let viewer = viewerWindow, let channel, let access, nextStream < UInt64.max else {
+  private func resumeReconnectViewer(_ viewer: ViewerWindow, entry: WindowEntry) -> Bool {
+    guard let channel, let access, nextStream < UInt64.max else {
       failReconnectViewer("无法恢复原窗口")
-      return
+      return false
     }
     let selectedAt = VideoStatistics.now()
     nextStream += 1
@@ -781,33 +963,34 @@ final class SharingModel: ObservableObject {
     let connection = videoLink
     guard videoScope.begin(window: entry.id, stream: stream) else {
       failReconnectViewer("无法恢复原窗口授权")
-      return
+      return false
     }
-    reconnectAwaitingAccess = false
-    reconnectContext = nil
-    viewerProblem = nil
-    viewerStats = nil
-    controlStatus = nil
-    nextControlSequence = 0
-    watchingStream = stream
-    watchingID = entry.id
-    watchingTitle = "\(entry.application) · \(entry.windowTitle)"
+    let title = "\(entry.application) · \(entry.windowTitle)"
+    viewer.onClose = nil
     viewer.prepareForReconnect(selectedAt: selectedAt)
+    watched[stream] = WatchedViewer(id: entry.id, title: title, stream: stream, window: viewer)
+    pendingKeyframes.removeValue(forKey: stream)
+    viewerStatsByStream.removeValue(forKey: stream)
+    viewerProblemsByStream.removeValue(forKey: stream)
+    controlStatusesByStream.removeValue(forKey: stream)
     configureViewer(viewer, connection: connection, stream: stream)
+    syncWatchSummary()
     do {
-      try channel.watchVideo(stream: stream)
+      try channel.setVideoStreams(Array(watched.keys))
       try channel.send(
         .videoStart,
-        ScopedVideoRequest(id: entry.id, revision: access.revision, stream: stream))
-      if viewer.isFocused { sendFocus(true) }
-      videoDeadline?.cancel()
-      videoDeadline = Task { [weak self] in
+        scopedVideoRequest(id: entry.id, revision: access.revision, stream: stream))
+      if viewer.isFocused { sendFocus(true, stream: stream) }
+      videoDeadlines[stream]?.cancel()
+      videoDeadlines[stream] = Task { [weak self] in
         do { try await Task.sleep(for: .seconds(8)) } catch { return }
-        guard let self, self.videoLink == connection, self.watchingStream == stream else { return }
+        guard let self, self.videoLink == connection, self.watched[stream] != nil else { return }
         self.beginViewerReconnect()
       }
+      return true
     } catch {
       beginViewerReconnect()
+      return false
     }
   }
 
@@ -820,8 +1003,8 @@ final class SharingModel: ObservableObject {
     reconnectAwaitingAccess = false
     reconnectBackoff.reset()
     notice = message
-    viewerProblem = message
     retireViewer(notifySource: false)
+    viewerProblem = message
     if channel == nil {
       reset(message)
     } else {
@@ -847,7 +1030,7 @@ final class SharingModel: ObservableObject {
     channel = nil
     phase = .reconnecting
     notice = "正在立即重连…"
-    viewerWindow?.beginReconnecting()
+    markReconnectWindowsReconnecting()
     ensureReconnectLoop()
   }
 
@@ -866,34 +1049,21 @@ final class SharingModel: ObservableObject {
   #endif
 
   private func retireViewer(notifySource: Bool) {
-    videoDeadline?.cancel()
-    videoDeadline = nil
-    let stop = watchingStream.flatMap { stream in
-      watchingID.map { ScopedVideoStop(id: $0, stream: stream) }
+    for stream in Array(watched.keys) {
+      stopViewer(stream: stream, notifySource: notifySource)
     }
-    if let stop {
-      _ = videoScope.acceptStop(connection: videoLink, stream: stop.stream)
-      try? channel?.watchVideo(stream: 0)
+    for id in Array(reconnectWindows.keys) {
+      let item = reconnectWindows.removeValue(forKey: id)
+      item?.window.onClose = nil
+      item?.window.close()
     }
-    watchingStream = nil
-    watchingID = nil
-    watchingTitle = nil
-    pendingKeyframe = nil
-    viewerStats = nil
-    controlStatus = nil
-    if let viewer = viewerWindow {
-      viewerWindow = nil
-      viewer.onClose = nil
-      viewer.close()
-    }
-    guard notifySource, let stop else { return }
-    do {
-      try channel?.send(.videoStop, stop)
-    } catch {
-      // No acknowledged stop path remains. Tear down this link and make the
-      // source retire the watcher instead of leaving it silently active.
-      reset("无法停止观看 · \(error.localizedDescription)")
-    }
+    for task in videoDeadlines.values { task.cancel() }
+    videoDeadlines.removeAll()
+    pendingKeyframes.removeAll()
+    viewerStatsByStream.removeAll()
+    viewerProblemsByStream.removeAll()
+    controlStatusesByStream.removeAll()
+    syncWatchSummary()
   }
 
   func request(_ kind: MessageKind, window: String) {
@@ -909,30 +1079,34 @@ final class SharingModel: ObservableObject {
     do { try channel?.send(kind, request) } catch { reset(error.localizedDescription) }
   }
 
-  private var currentControlAuthorized: Bool {
-    guard phase == .viewing, features.contains(.windowControl), let id = watchingID,
-      access?.viewableWindows.first(where: { $0.id == id })?.control == true
+  private func controlAuthorized(for stream: UInt64) -> Bool {
+    guard phase == .viewing, features.contains(.windowControl),
+      let session = watched[stream],
+      access?.viewableWindows.first(where: { $0.id == session.id })?.control == true
     else { return false }
     return true
   }
 
-  private func sendFocus(_ focused: Bool) {
-    guard currentControlAuthorized else { return }
-    sendControl(.focus, focused: focused)
+  private func sendFocus(_ focused: Bool, stream: UInt64? = nil) {
+    guard let session = stream.flatMap({ watched[$0] }) ?? watched.values.max(by: { $0.stream < $1.stream }),
+      controlAuthorized(for: session.stream)
+    else { return }
+    sendControl(.focus, stream: session.stream, focused: focused)
   }
 
   private func sendControl(
-    _ action: WindowControlAction, focused: Bool? = nil,
+    _ action: WindowControlAction, stream: UInt64? = nil, focused: Bool? = nil,
     start: CGPoint? = nil, end: CGPoint? = nil,
     width: Double? = nil, height: Double? = nil
   ) {
-    guard currentControlAuthorized, let id = watchingID, let access, let channel else { return }
-    let isFocused = focused ?? viewerWindow?.isFocused ?? false
+    guard let session = stream.flatMap({ watched[$0] }) ?? watched.values.max(by: { $0.stream < $1.stream }),
+      controlAuthorized(for: session.stream), let access, let channel else { return }
+    let isFocused = focused ?? session.window.isFocused
     guard action == .focus || isFocused else { return }
     guard nextControlSequence < UInt64.max else { return }
     nextControlSequence += 1
     let event = WindowControlEvent(
-      id: id, revision: access.revision, sequence: nextControlSequence, action: action,
+      id: session.id, revision: access.revision, sequence: nextControlSequence, action: action,
       focused: isFocused, x: start.map { Double($0.x) }, y: start.map { Double($0.y) },
       endX: end.map { Double($0.x) }, endY: end.map { Double($0.y) },
       width: width, height: height)

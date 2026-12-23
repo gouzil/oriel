@@ -1,13 +1,14 @@
 import Foundation
 
 enum SharingError: LocalizedError {
-  case unreachable, invalidMessage, unavailable
+  case unreachable, invalidMessage, unavailable, encoderUnavailable
 
   var errorDescription: String? {
     switch self {
     case .unreachable: return "无法连接这台 Mac"
     case .invalidMessage: return "对端消息与当前授权状态不符"
     case .unavailable: return "无法读取这个窗口"
+    case .encoderUnavailable: return "无法创建 HEVC 编码器，已达到并发上限"
     }
   }
 }
@@ -38,6 +39,8 @@ struct SessionFeatures: OptionSet, Codable {
   // JPEG previews, while continuous video requires scoped control and frames.
   static let scopedWindowVideo = Self(rawValue: 1 << 11)
   static let windowControl = Self(rawValue: 1 << 12)
+  static let multiWindow = Self(rawValue: 1 << 13)
+  static let videoFEC = Self(rawValue: 1 << 14)
   static var supported: Self {
     if #available(macOS 14.2, *) { return available(canExcludeChildWindows: true) }
     return available(canExcludeChildWindows: false)
@@ -45,7 +48,9 @@ struct SessionFeatures: OptionSet, Codable {
 
   static func available(canExcludeChildWindows: Bool) -> Self {
     var features: Self = [.jpegPreview, .controlRequests]
-    if canExcludeChildWindows { features.formUnion([.scopedWindowVideo, .windowControl]) }
+    if canExcludeChildWindows {
+      features.formUnion([.scopedWindowVideo, .windowControl, .multiWindow, .videoFEC])
+    }
     return features
   }
 }
@@ -132,6 +137,7 @@ struct ScopedVideoRequest: Codable, Equatable {
   let id: String
   let revision: UInt64
   let stream: UInt64
+  var fec: Bool? = nil
 }
 
 struct ScopedVideoStatus: Codable, Equatable {

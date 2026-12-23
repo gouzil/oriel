@@ -145,6 +145,10 @@ private enum AccessChecks {
       checkReconnectBackoff()
       return
     }
+    if args.dropFirst() == ["--check-video-stream-quota"] {
+      checkVideoStreamQuota()
+      return
+    }
     if args.dropFirst() == ["--check-window-control-loopback"] {
       try await checkWindowControlLoopback()
       return
@@ -345,18 +349,30 @@ private enum AccessChecks {
     try viewer.startVideo(FrameReceiver { frame in feed.yield(frame) })
     defer { viewer.stopVideo() }
     var pictures = frames.makeAsyncIterator()
-    for (index, window) in ["A", "B"].enumerated() {
-      let stream = UInt64(index) + 1
-      let marker = Data("Synthetic \(window)".utf8)
-      try viewer.watchVideo(stream: stream)
-      let count = try source.sendFrame(marker, keyframe: true, stream: stream)
-      precondition(count == 1)
+    try viewer.setVideoStreams([1, 2])
+    let first = Data("Synthetic A".utf8)
+    let second = Data("Synthetic B".utf8)
+    let firstCount = try source.sendFrame(first, keyframe: true, stream: 1)
+    let secondCount = try source.sendFrame(second, keyframe: true, stream: 2)
+    precondition(firstCount == 1 && secondCount == 1)
+    var received: [UInt64: Data] = [:]
+    for _ in 0..<2 {
       guard let picture = await pictures.next() else {
-        preconditionFailure("Approved synthetic picture not delivered")
+        preconditionFailure("Concurrent synthetic picture not delivered")
       }
-      precondition(picture.stream == stream && picture.bytes == marker)
+      received[picture.stream] = picture.bytes
     }
-    print("PASS  approved A/B keep separate static previews, start replies and scoped pictures")
+    precondition(received == [1: first, 2: second])
+
+    try viewer.setVideoStreams([1, 2, 3])
+    let protected = Data("Synthetic FEC".utf8)
+    let datagrams = try source.sendFrame(protected, keyframe: true, stream: 3, fec: true)
+    precondition(datagrams == 2, "FEC adds one parity datagram per picture")
+    guard let protectedPicture = await pictures.next() else {
+      preconditionFailure("FEC synthetic picture not delivered")
+    }
+    precondition(protectedPicture.stream == 3 && protectedPicture.bytes == protected)
+    print("PASS  approved windows stream concurrently and FEC preserves scoped pictures")
   }
 
   private static func checkHEVCPictureClassification() {
@@ -403,7 +419,11 @@ private enum AccessChecks {
     let stop = ScopedVideoStop(id: start.id, stream: start.stream)
     let stopCopy = try decode.decode(ScopedVideoStop.self, from: codec.encode(stop))
     precondition(stopCopy == stop)
-    print("PASS  start, status and stop preserve the same scoped window and stream")
+    let protected = ScopedVideoRequest(id: "Fixture B", revision: 9, stream: 3, fec: true)
+    let protectedCopy = try decode.decode(
+      ScopedVideoRequest.self, from: codec.encode(protected))
+    precondition(protectedCopy == protected && protectedCopy.fec == true)
+    print("PASS  start, status and stop preserve scoped identity and optional FEC")
   }
 
   private static func checkWindowControlSchema() throws {
@@ -455,6 +475,22 @@ private enum AccessChecks {
     backoff.reset()
     precondition(backoff.next() == 250)
     print("PASS  reconnect backoff grows to five seconds and resets after a stable session")
+  }
+
+  private static func checkVideoStreamQuota() {
+    let gib = UInt64(1 << 30)
+    precondition(VideoStreamQuota(physicalMemory: 4 * gib).maxStreams == 4)
+    precondition(VideoStreamQuota(physicalMemory: 8 * gib).maxStreams == 8)
+    let large = VideoStreamQuota(physicalMemory: 16 * gib)
+    precondition(large.maxStreams == 12)
+    precondition(large.effectiveQuality(requested: .auto, active: 1) == .auto)
+    precondition(large.effectiveQuality(requested: .smooth, active: 2) == .smooth)
+    precondition(large.effectiveQuality(requested: .auto, active: 3) == .balanced)
+    precondition(large.effectiveQuality(requested: .smooth, active: 5) == .balanced)
+    precondition(large.effectiveQuality(requested: .balanced, active: 6) == .still)
+    precondition(large.effectiveQuality(requested: .still, active: 10) == .still)
+    precondition(large.canAdd(active: 11) && !large.canAdd(active: 12))
+    print("PASS  stream quota caps concurrency and steps quality down before rejection")
   }
 
   @MainActor private static func checkWindowControlLoopback() async throws {
@@ -553,13 +589,18 @@ private enum AccessChecks {
                  "Legacy continuous video must not be negotiated without a scoped-frame identity")
     precondition(SessionFeatures.scopedWindowVideo.rawValue == 1 << 11)
     precondition(SessionFeatures.windowControl.rawValue == 1 << 12)
+    precondition(SessionFeatures.multiWindow.rawValue == 1 << 13)
+    precondition(SessionFeatures.videoFEC.rawValue == 1 << 14)
     let capable = SessionFeatures.available(canExcludeChildWindows: true)
     let staticOnly = SessionFeatures.available(canExcludeChildWindows: false)
     precondition(capable.intersection([.scopedWindowVideo, .jpegPreview])
                    == [.scopedWindowVideo, .jpegPreview])
     precondition(capable.contains(.windowControl))
+    precondition(capable.contains([.multiWindow, .videoFEC]))
     precondition(staticOnly.intersection([.scopedWindowVideo, .jpegPreview]) == [.jpegPreview])
     precondition(!staticOnly.contains(.windowControl))
+    precondition(!staticOnly.contains(.multiWindow))
+    precondition(!staticOnly.contains(.videoFEC))
     if #available(macOS 14.2, *) { precondition(SessionFeatures.supported == capable) }
     else { precondition(SessionFeatures.supported == staticOnly) }
     print("PASS  older peers keep static preview; scoped video also requires macOS 14.2+")

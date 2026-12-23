@@ -12,7 +12,12 @@ struct ScopedVideoState {
   private var connection: UUID?
   private var grants: Set<String> = []
   private var lastStream: UInt64 = 0
-  private var watch: Watch?
+  private var watches: [UInt64: Watch] = [:]
+  private let concurrent: Bool
+
+  init(concurrent: Bool = false) {
+    self.concurrent = concurrent
+  }
 
   /// A different transport neither inherits grants nor resumes old pictures.
   mutating func replaceConnection(_ next: UUID?) {
@@ -20,13 +25,13 @@ struct ScopedVideoState {
     connection = next
     grants = []
     lastStream = 0
-    watch = nil
+    watches.removeAll()
   }
 
   mutating func replaceGrants(_ allowed: Set<String>) {
     guard connection != nil else { return }
     grants = allowed
-    if let watch, !grants.contains(watch.window) { self.watch = nil }
+    watches = watches.filter { grants.contains($0.value.window) }
   }
 
   /// Control requests are ordered. A stream number is used at most once per
@@ -35,19 +40,20 @@ struct ScopedVideoState {
   mutating func begin(window: String, stream: UInt64) -> Bool {
     guard connection != nil, grants.contains(window), stream > lastStream else { return false }
     lastStream = stream
-    watch = Watch(window: window, stream: stream)
+    if !concurrent { watches.removeAll() }
+    watches[stream] = Watch(window: window, stream: stream)
     return true
   }
 
   func isCurrent(connection: UUID, stream: UInt64) -> Bool {
-    guard self.connection == connection, let watch else { return false }
-    return watch.stream == stream && grants.contains(watch.window)
+    guard self.connection == connection, let watch = watches[stream] else { return false }
+    return grants.contains(watch.window)
   }
 
   @discardableResult
   mutating func markReady(connection: UUID, stream: UInt64) -> Bool {
     guard isCurrent(connection: connection, stream: stream) else { return false }
-    watch?.ready = true
+    watches[stream]?.ready = true
     return true
   }
 
@@ -60,12 +66,12 @@ struct ScopedVideoState {
   @discardableResult
   mutating func acceptStop(connection: UUID, stream: UInt64) -> Bool {
     guard isCurrent(connection: connection, stream: stream) else { return false }
-    watch = nil
+    watches.removeValue(forKey: stream)
     return true
   }
 
   func allowsSend(connection: UUID, stream: UInt64) -> Bool {
-    isCurrent(connection: connection, stream: stream) && watch?.ready == true
+    isCurrent(connection: connection, stream: stream) && watches[stream]?.ready == true
   }
 
   func allowsPresentation(connection: UUID, stream: UInt64) -> Bool {

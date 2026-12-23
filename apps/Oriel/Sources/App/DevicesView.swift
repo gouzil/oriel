@@ -121,6 +121,11 @@ struct DevicesView: View {
         } else {
           Text("连接中…").foregroundStyle(.secondary)
         }
+        if model.features.contains(.videoFEC) {
+          Toggle("弱网纠错（FEC，新窗口生效）", isOn: $model.videoFEC)
+            .toggleStyle(.switch)
+            .controlSize(.small)
+        }
       }
     }
     ForEach(access.viewableWindows) { item in
@@ -130,8 +135,8 @@ struct DevicesView: View {
           Text(item.control ? "已授权控制" : "只读").foregroundStyle(.secondary)
           Spacer()
           if model.features.contains(.scopedWindowVideo) {
-            if model.watchingWindow == item.id {
-              Button("停止观看") { model.stopWatching() }
+            if model.isWatching(window: item.id) {
+              Button("停止观看") { model.stopWatching(window: item.id) }
             } else {
               Button("观看") { model.watch(window: item.id) }
             }
@@ -212,7 +217,11 @@ private struct SourceView: View {
       if host.isStreaming {
         Divider()
         HStack {
-          Label("\(model.peerName) 正在观看", systemImage: "eye")
+          Label(
+            host.activeVideoCount > 1
+              ? "\(model.peerName) 正在观看 \(host.activeVideoCount) 个窗口"
+              : "\(model.peerName) 正在观看",
+            systemImage: "eye")
           Spacer()
           Button("停止共享", role: .destructive) { host.stopSharing() }
         }

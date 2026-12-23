@@ -6,8 +6,8 @@
 //! sender splits each picture into chunks; the receiver reassembles only the
 //! newest picture and reports drops instead of waiting.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use quinn::Connection;
@@ -18,6 +18,7 @@ pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAGIC: [u8; 2] = *b"OV";
 const VERSION: u8 = 2;
 const FLAG_KEYFRAME: u8 = 1;
+const FLAG_PARITY: u8 = 2;
 
 /// A reassembled picture handed to the platform decoder.
 #[derive(Clone, uniffi::Record)]
@@ -57,6 +58,7 @@ pub struct VideoCounters {
     pub sent_frames: u64,
     pub sent_datagrams: u64,
     pub send_failures: u64,
+    pub recovered: u64,
 }
 
 impl VideoCounters {
@@ -72,6 +74,7 @@ impl VideoCounters {
             sent_frames: self.sent_frames + other.sent_frames,
             sent_datagrams: self.sent_datagrams + other.sent_datagrams,
             send_failures: self.send_failures + other.send_failures,
+            recovered: self.recovered + other.recovered,
         }
     }
 }
@@ -93,6 +96,7 @@ struct Pending {
     present: Vec<bool>,
     received: u16,
     duplicates: u32,
+    parity: Option<Vec<u8>>,
     sent_micros: i64,
     first_micros: i64,
 }
@@ -110,6 +114,7 @@ impl Pending {
             present: vec![false; total as usize],
             received: 0,
             duplicates: 0,
+            parity: None,
             sent_micros: sent,
             first_micros: now,
         }
@@ -117,6 +122,11 @@ impl Pending {
 
     fn complete(&self) -> bool {
         self.received == self.total
+            || (self.parity.is_some() && self.received.saturating_add(1) == self.total)
+    }
+
+    fn missing_index(&self) -> Option<usize> {
+        self.present.iter().position(|present| !present)
     }
 }
 
@@ -149,12 +159,18 @@ impl Reassembler {
             return None;
         }
         let flags = datagram[3];
+        let is_parity = flags & FLAG_PARITY != 0;
         let sequence = u32::from_be_bytes(datagram[4..8].try_into().unwrap()) as u64;
         let index = u16::from_be_bytes(datagram[8..10].try_into().unwrap());
         let total = u16::from_be_bytes(datagram[10..12].try_into().unwrap());
         let frame_len = u32::from_be_bytes(datagram[12..16].try_into().unwrap()) as usize;
         let sent = i64::from_be_bytes(datagram[16..24].try_into().unwrap());
-        if total == 0 || index >= total || frame_len == 0 || frame_len > MAX_FRAME {
+        if total == 0
+            || frame_len == 0
+            || frame_len > MAX_FRAME
+            || (is_parity && index != total)
+            || (!is_parity && index >= total)
+        {
             self.counters.malformed += 1;
             return None;
         }
@@ -188,29 +204,73 @@ impl Reassembler {
             self.counters.malformed += 1;
             return None;
         }
-        if pending.present[index as usize] {
-            pending.duplicates += 1;
-            self.counters.duplicates += 1;
-            return None;
-        }
-        let offset = pending.chunk_size * index as usize;
-        let expected = if index == total - 1 {
-            frame_len.saturating_sub(offset)
-        } else {
-            pending.chunk_size
-        };
         let payload = &datagram[HEADER..];
-        if payload.len() != expected || offset + expected > frame_len {
-            self.counters.malformed += 1;
-            return None;
+        if is_parity {
+            if payload.len() != pending.chunk_size {
+                self.counters.malformed += 1;
+                return None;
+            }
+            if pending.parity.is_some() {
+                pending.duplicates += 1;
+                self.counters.duplicates += 1;
+                return None;
+            }
+            pending.parity = Some(payload.to_vec());
+        } else {
+            if pending.present[index as usize] {
+                pending.duplicates += 1;
+                self.counters.duplicates += 1;
+                return None;
+            }
+            let offset = pending.chunk_size * index as usize;
+            let expected = if index == total - 1 {
+                frame_len.saturating_sub(offset)
+            } else {
+                pending.chunk_size
+            };
+            if payload.len() != expected || offset + expected > frame_len {
+                self.counters.malformed += 1;
+                return None;
+            }
+            pending.buffer[offset..offset + expected].copy_from_slice(payload);
+            pending.present[index as usize] = true;
+            pending.received += 1;
         }
-        pending.buffer[offset..offset + expected].copy_from_slice(payload);
-        pending.present[index as usize] = true;
-        pending.received += 1;
         if !pending.complete() {
             return None;
         }
-        let done = self.pending.take().unwrap();
+        let mut done = self.pending.take().unwrap();
+        if done.received < done.total {
+            let Some(missing) = done.missing_index() else { return None };
+            let Some(parity) = done.parity.as_ref() else { return None };
+            let offset = done.chunk_size * missing;
+            let expected = if missing == done.total as usize - 1 {
+                done.frame_len.saturating_sub(offset)
+            } else {
+                done.chunk_size
+            };
+            if parity.len() < expected {
+                self.counters.malformed += 1;
+                return None;
+            }
+            let mut recovered = parity.clone();
+            for (index, present) in done.present.iter().enumerate() {
+                if !present {
+                    continue;
+                }
+                let start = done.chunk_size * index;
+                let length = if index == done.total as usize - 1 {
+                    done.frame_len.saturating_sub(start)
+                } else {
+                    done.chunk_size
+                };
+                for (offset, byte) in done.buffer[start..start + length].iter().enumerate() {
+                    recovered[offset] ^= *byte;
+                }
+            }
+            done.buffer[offset..offset + expected].copy_from_slice(&recovered[..expected]);
+            self.counters.recovered += 1;
+        }
         self.counters.frames += 1;
         self.counters.bytes += done.frame_len as u64;
         Some(ReceivedFrame {
@@ -240,27 +300,66 @@ pub fn send_picture(
     keyframe: bool,
     sequence: u64,
     sent_micros: i64,
+    fec: bool,
 ) -> Result<u32, String> {
+    let max = conn
+        .max_datagram_size()
+        .filter(|size| *size > HEADER + 64)
+        .ok_or_else(|| "peer does not accept QUIC datagrams".to_string())?;
+    let datagrams = picture_datagrams(
+        stream,
+        frame,
+        keyframe,
+        sequence,
+        sent_micros,
+        max,
+        fec,
+    )?;
+    let mut sent = 0;
+    for datagram in datagrams {
+        match conn.send_datagram(datagram.into()) {
+            Ok(()) => sent += 1,
+            // A blocked send buffer is a dropped picture, not a stream stall.
+            Err(_) => break,
+        }
+    }
+    Ok(sent)
+}
+
+fn picture_datagrams(
+    stream: u64,
+    frame: &[u8],
+    keyframe: bool,
+    sequence: u64,
+    sent_micros: i64,
+    datagram_size: usize,
+    fec: bool,
+) -> Result<Vec<Vec<u8>>, String> {
     if stream == 0 {
         return Err("video needs an active stream".into());
     }
     if frame.is_empty() || frame.len() > MAX_FRAME {
         return Err("picture does not fit the wire limit".into());
     }
-    let max = conn
-        .max_datagram_size()
-        .filter(|size| *size > HEADER + 64)
-        .ok_or_else(|| "peer does not accept QUIC datagrams".to_string())?;
-    let payload = max.min(1200).saturating_sub(HEADER);
+    let payload = datagram_size.min(1200).saturating_sub(HEADER);
+    if payload == 0 {
+        return Err("datagram size leaves no picture payload".into());
+    }
     let total = frame.len().div_ceil(payload);
     if total > u16::MAX as usize {
         return Err("too many chunks for one picture".into());
     }
     let chunk_size = frame.len().div_ceil(total);
-    let mut sent = 0;
+    let mut parity = vec![0u8; chunk_size];
+    let mut datagrams = Vec::with_capacity(total + usize::from(fec));
     for index in 0..total {
         let offset = chunk_size * index;
         let end = (offset + chunk_size).min(frame.len());
+        if fec {
+            for (position, byte) in frame[offset..end].iter().enumerate() {
+                parity[position] ^= *byte;
+            }
+        }
         let mut datagram = Vec::with_capacity(HEADER + end - offset);
         datagram.extend_from_slice(&MAGIC);
         datagram.push(VERSION);
@@ -272,17 +371,35 @@ pub fn send_picture(
         datagram.extend_from_slice(&sent_micros.to_be_bytes());
         datagram.extend_from_slice(&stream.to_be_bytes());
         datagram.extend_from_slice(&frame[offset..end]);
-        match conn.send_datagram(datagram.into()) {
-            Ok(()) => sent += 1,
-            // A blocked send buffer is a dropped picture, not a stream stall.
-            Err(_) => break,
-        }
+        datagrams.push(datagram);
     }
-    Ok(sent)
+    if fec {
+        let mut datagram = Vec::with_capacity(HEADER + parity.len());
+        datagram.extend_from_slice(&MAGIC);
+        datagram.push(VERSION);
+        datagram.push(if keyframe { FLAG_KEYFRAME | FLAG_PARITY } else { FLAG_PARITY });
+        datagram.extend_from_slice(&(sequence as u32).to_be_bytes());
+        datagram.extend_from_slice(&(total as u16).to_be_bytes());
+        datagram.extend_from_slice(&(total as u16).to_be_bytes());
+        datagram.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        datagram.extend_from_slice(&sent_micros.to_be_bytes());
+        datagram.extend_from_slice(&stream.to_be_bytes());
+        datagram.extend_from_slice(&parity);
+        datagrams.push(datagram);
+    }
+    Ok(datagrams)
+}
+
+pub fn stream_id(datagram: &[u8]) -> Option<u64> {
+    if datagram.len() < HEADER || datagram[0..2] != MAGIC || datagram[2] != VERSION {
+        return None;
+    }
+    let stream = u64::from_be_bytes(datagram[24..32].try_into().ok()?);
+    (stream != 0).then_some(stream)
 }
 
 pub struct VideoReader {
-    stream: Arc<AtomicU64>,
+    streams: Arc<RwLock<HashSet<u64>>>,
     task: tokio::task::JoinHandle<()>,
     pub counters: Arc<Mutex<VideoCounters>>,
 }
@@ -293,33 +410,67 @@ impl VideoReader {
         conn: Connection,
         sink: Arc<dyn FrameSink>,
     ) -> Self {
-        let stream = Arc::new(AtomicU64::new(0));
+        let streams = Arc::new(RwLock::new(HashSet::new()));
         let counters = Arc::new(Mutex::new(VideoCounters::default()));
-        let task_stream = stream.clone();
+        let task_streams = streams.clone();
         let task_counters = counters.clone();
         let task = runtime.spawn(async move {
-            let mut reassembler = Reassembler::default();
+            let mut reassemblers: HashMap<u64, Reassembler> = HashMap::new();
+            let mut retired = VideoCounters::default();
             while let Ok(datagram) = conn.read_datagram().await {
-                reassembler.watch(task_stream.load(Ordering::Acquire));
-                if let Some(frame) = reassembler.push(&datagram, now_micros()) {
-                    if frame.stream == task_stream.load(Ordering::Acquire) {
-                        sink.on_frame(frame);
+                let watched = task_streams
+                    .read()
+                    .map(|streams| streams.clone())
+                    .unwrap_or_default();
+                let inactive: Vec<u64> = reassemblers
+                    .keys()
+                    .copied()
+                    .filter(|stream| !watched.contains(stream))
+                    .collect();
+                for stream in inactive {
+                    if let Some(reassembler) = reassemblers.remove(&stream) {
+                        retired = retired.merge(reassembler.counters());
                     }
                 }
+                if let Some(stream) = stream_id(&datagram) {
+                    if watched.contains(&stream) {
+                        let reassembler = reassemblers.entry(stream).or_insert_with(|| {
+                            let mut reassembler = Reassembler::default();
+                            reassembler.watch(stream);
+                            reassembler
+                        });
+                        if let Some(frame) = reassembler.push(&datagram, now_micros()) {
+                            if watched.contains(&frame.stream) {
+                                sink.on_frame(frame);
+                            }
+                        }
+                    }
+                }
+                let mut total = retired;
+                for reassembler in reassemblers.values() {
+                    total = total.merge(reassembler.counters());
+                }
                 if let Ok(mut shared) = task_counters.lock() {
-                    *shared = reassembler.counters();
+                    *shared = total;
                 }
             }
         });
-        Self { stream, task, counters }
+        Self { streams, task, counters }
     }
 
     pub fn watch(&self, stream: u64) {
-        self.stream.store(stream, Ordering::Release);
+        self.set_streams(if stream == 0 { Vec::new() } else { vec![stream] });
+    }
+
+    pub fn set_streams(&self, streams: Vec<u64>) {
+        let next: HashSet<u64> = streams.into_iter().filter(|stream| *stream != 0).collect();
+        if let Ok(mut current) = self.streams.write() {
+            *current = next;
+        }
     }
 
     pub fn stop(&self) {
-        self.watch(0);
+        self.set_streams(Vec::new());
         self.task.abort();
     }
 }
@@ -414,5 +565,67 @@ mod tests {
         assert_eq!(r.counters().duplicates, 1);
         assert!(r.push(&datagram(1, 1, 2, 8, false, &[1; 3]), 3).is_none());
         assert_eq!(r.counters().malformed, 1);
+    }
+
+    #[test]
+    fn parity_recovers_one_missing_chunk() {
+        let frame = b"abcdefgh".to_vec();
+        let mut parity = datagram(1, 2, 2, 8, true, &[4, 4, 4, 12]);
+        parity[3] |= FLAG_PARITY;
+        let mut r = Reassembler::default();
+        r.watch(1);
+        assert!(r.push(&datagram(1, 0, 2, 8, true, b"abcd"), 1).is_none());
+        let done = r.push(&parity, 2).unwrap();
+        assert_eq!(done.bytes, frame);
+        assert_eq!(r.counters().recovered, 1);
+    }
+
+    #[test]
+    fn parity_cannot_recover_two_missing_chunks() {
+        let mut parity = datagram(1, 2, 2, 8, true, &[4, 4, 4, 12]);
+        parity[3] |= FLAG_PARITY;
+        let mut r = Reassembler::default();
+        r.watch(1);
+        assert!(r.push(&parity, 1).is_none());
+        assert_eq!(r.counters().recovered, 0);
+    }
+
+    #[test]
+    fn sender_parity_recovers_any_single_missing_chunk() {
+        let frame: Vec<u8> = (0..5000).map(|index| (index * 37 % 251) as u8).collect();
+        let protected = picture_datagrams(1, &frame, true, 7, 99, 300, true).unwrap();
+        let data_count = protected.len() - 1;
+        assert!(data_count > 2);
+        for missing in 0..data_count {
+            let mut reassembler = Reassembler::default();
+            reassembler.watch(1);
+            let mut done = None;
+            for (index, datagram) in protected.iter().enumerate() {
+                if index == missing {
+                    continue;
+                }
+                if let Some(received) = reassembler.push(datagram, index as i64 + 1) {
+                    done = Some(received);
+                }
+            }
+            let received = done.expect("one missing chunk must be recovered from parity");
+            assert_eq!(received.bytes, frame);
+            assert_eq!(reassembler.counters().recovered, 1);
+        }
+
+        let unprotected = picture_datagrams(1, &frame, true, 8, 99, 300, false).unwrap();
+        let mut reassembler = Reassembler::default();
+        reassembler.watch(1);
+        for (index, datagram) in unprotected.iter().enumerate().skip(1) {
+            assert!(reassembler.push(datagram, index as i64 + 1).is_none());
+        }
+        assert_eq!(reassembler.counters().recovered, 0);
+    }
+
+    #[test]
+    fn stream_identity_is_parsed_before_reassembly() {
+        let packet = scoped_datagram(7, 1, 0, b"x");
+        assert_eq!(stream_id(&packet), Some(7));
+        assert_eq!(stream_id(&packet[..HEADER - 1]), None);
     }
 }

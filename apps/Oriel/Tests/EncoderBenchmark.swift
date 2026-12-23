@@ -211,12 +211,36 @@ func runStress(_ config: StressConfig, frames: [CVPixelBuffer]) {
   probe.add("\(name)\tend\t\(status)")
 }
 
+func runEncoderSlots() {
+  var encoders: [VideoEncoder] = []
+  defer { encoders.forEach { $0.invalidate() } }
+  for slot in 1...16 {
+    let encoder = VideoEncoder(
+      width: 640, height: 360, profile: (15, 3_000_000), send: { _, _, _ in },
+      onEncoded: { _, _ in })
+    probe.add(
+      "slots\tcreate\t\(slot)\t\(encoder.benchmarkCreateStatus.map(String.init) ?? "-")"
+        + "\t\(encoder.benchmarkPrepareStatus.map(String.init) ?? "-")\t\(encoder.isAvailable ? 1 : 0)")
+    guard encoder.isAvailable else {
+      encoder.invalidate()
+      return
+    }
+    encoders.append(encoder)
+  }
+}
+
 @main enum EncoderBenchmark {
   static func main() {
     do {
       let args = Array(CommandLine.arguments.dropFirst())
       let modes = args.filter { $0 != "--reverse" }
       guard args.filter({ $0 == "--reverse" }).count <= 1 else { throw ProbeError.flags }
+      if modes == ["--encoder-slots"] {
+        guard !args.contains("--reverse") else { throw ProbeError.flags }
+        runEncoderSlots()
+        for row in probe.snapshot() { print(row) }
+        return
+      }
       if let mode = modes.first, modes.count == 1,
          ["--soak", "--soak-1", "--soak-smoke", "--soak-smoke-1"].contains(mode) {
         guard !args.contains("--reverse") else { throw ProbeError.flags }
