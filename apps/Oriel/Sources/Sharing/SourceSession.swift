@@ -319,7 +319,7 @@ final class SourceSession: ObservableObject {
     videoGate = nil
     videoStartTask?.cancel()
     videoStartTask = nil
-    activationObservers.forEach(NotificationCenter.default.removeObserver)
+    activationObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
     activationObservers.removeAll()
     streamer?.stop()
     streamer = nil
@@ -335,18 +335,14 @@ final class SourceSession: ObservableObject {
   }
   private func observeActivation() {
     guard activationObservers.isEmpty else { return }
-    for (name, active) in [
-      (NSApplication.didBecomeActiveNotification, true),
-      (NSApplication.didResignActiveNotification, false),
-    ] {
-      let observer = NotificationCenter.default.addObserver(
-        forName: name, object: nil, queue: .main
-      ) { [weak self] _ in
-        MainActor.assumeIsolated {
-          self?.streamer?.applicationActivationChanged(active: active)
-        }
+    let center = NSWorkspace.shared.notificationCenter
+    let observer = center.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.streamer?.frontmostApplicationChanged()
       }
-      activationObservers.append(observer)
     }
+    activationObservers.append(observer)
   }
 }

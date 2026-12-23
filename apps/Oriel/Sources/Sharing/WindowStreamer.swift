@@ -94,6 +94,7 @@ private struct QualityTarget: Equatable {
 /// stops as soon as the grant disappears.
 final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
   private let window: SCWindow
+  private let ownerPID: pid_t?
   private var quality: VideoQuality
   private var qualityQueue = VideoQualityQueue<QualityTarget>()
   private var qualityTask: Task<Void, Never>?
@@ -117,6 +118,11 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   private var profile: (fps: Int, bitrate: Int)
   // SCStream, the pending start and the timer are main-actor owned.
   private var cancelled = false
+  private var ownerIsActive: Bool {
+    AutoQualityPolicy.ownerIsActive(
+      frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+      ownerPID: ownerPID)
+  }
 
   init(
     window: SCWindow, quality: VideoQuality,
@@ -126,12 +132,16 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     onQualityStatus: @escaping (String) -> Void
   ) {
     self.window = window
+    let ownerPID = window.owningApplication?.processID
+    self.ownerPID = ownerPID
     self.quality = quality
     self.send = send
     self.failed = failed
     self.onStats = onStats
     self.onQualityStatus = onQualityStatus
-    self.profile = quality.profile(active: NSApplication.shared.isActive)
+    self.profile = quality.profile(active: AutoQualityPolicy.ownerIsActive(
+      frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+      ownerPID: ownerPID))
     super.init()
   }
 
@@ -150,7 +160,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
     self.stream = stream
     startTimer()
-    enqueueQuality(for: quality.profile(active: NSApplication.shared.isActive))
+    enqueueQuality(for: quality.profile(active: ownerIsActive))
   }
 
   @MainActor func stop() {
@@ -172,12 +182,12 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
   @MainActor func updateQuality(_ quality: VideoQuality) {
     self.quality = quality
-    enqueueQuality(for: quality.profile(active: NSApplication.shared.isActive))
+    enqueueQuality(for: quality.profile(active: ownerIsActive))
   }
 
-  @MainActor func applicationActivationChanged(active: Bool) {
+  @MainActor func frontmostApplicationChanged() {
     guard quality == .auto else { return }
-    enqueueQuality(for: quality.profile(active: active))
+    enqueueQuality(for: quality.profile(active: ownerIsActive))
   }
 
   @MainActor private func enqueueQuality(for profile: (fps: Int, bitrate: Int)) {

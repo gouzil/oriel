@@ -17,5 +17,10 @@ enum VideoQualityChecks {
     state.cancel()
     precondition(!state.complete(c) && state.next() == nil)
     print("PASS  quality updates serialize, keep latest and ignore retired completions")
+    precondition(AutoQualityPolicy.ownerIsActive(frontmostPID: 42, ownerPID: 42))
+    precondition(!AutoQualityPolicy.ownerIsActive(frontmostPID: 7, ownerPID: 42))
+    precondition(!AutoQualityPolicy.ownerIsActive(frontmostPID: nil, ownerPID: 42))
+    precondition(!AutoQualityPolicy.ownerIsActive(frontmostPID: 42, ownerPID: nil))
+    print("PASS  auto quality follows the shared window owner, not Oriel itself")
   }
 }
