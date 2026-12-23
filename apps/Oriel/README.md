@@ -126,9 +126,12 @@ build/access-checks --check-video-stream-quota
 ```bash
 scripts/build-app.sh --benchmark-encoder
 build/oriel-encoder-benchmark --encoder-slots
+build/oriel-encoder-benchmark --concurrent-ladder
 ```
 
-该扫描只验证本机可同时预创建多少个 640×360、15 fps HEVC 会话；不验证 1080p 持续并发、帧率或端到端弱网表现。
+`--encoder-slots` 验证本机可同时预创建多少个 640×360、15 fps HEVC 会话；
+`--concurrent-ladder` 用 1080p 合成帧验证 1/2/5/10 路在配额档位下各持续 3 秒的交付。
+两者都不验证 ScreenCaptureKit 采集、60 秒长稳、真实网络或端到端弱网表现。
 
 以下检查涉及钥匙串或本地配对，请在专用测试环境中单独运行：
 
