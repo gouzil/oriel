@@ -168,10 +168,18 @@ private struct SourceView: View {
   var body: some View {
     if let access = host.access {
       if !access.permissions.recording {
-        Text("允许屏幕录制后可选择要共享的窗口")
-        Button("打开屏幕录制设置") {
-          _ = CGRequestScreenCaptureAccess()
-          openPrivacy("ScreenCapture")
+        VStack(alignment: .leading, spacing: 6) {
+          Text("允许屏幕录制后可选择要共享的窗口")
+          Text("开启权限后需要重新启动 Oriel 才会生效")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          HStack {
+            Button("打开屏幕录制设置") {
+              _ = CGRequestScreenCaptureAccess()
+              openPrivacy("ScreenCapture")
+            }
+            Button("重新启动 Oriel") { relaunch() }
+          }
         }
       } else {
         if let error = host.inventoryError {
@@ -252,6 +260,20 @@ private struct SourceView: View {
       string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)")
     {
       NSWorkspace.shared.open(url)
+    }
+  }
+
+  private func relaunch() {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    task.arguments = ["-n", Bundle.main.bundleURL.path]
+    do {
+      try task.run()
+    } catch {
+      return
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+      NSApplication.shared.terminate(nil)
     }
   }
 }
