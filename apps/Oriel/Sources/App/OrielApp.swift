@@ -9,6 +9,11 @@ final class AppState: ObservableObject {
   let discovery = Discovery()
   private var starting = false
   private var phaseChanges: AnyCancellable?
+  private let iconObservation = NSApplication.shared.publisher(for: \.effectiveAppearance)
+    .sink { appearance in
+      let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+      NSApp.applicationIconImage = dark ? NSImage(named: "AppIcon-Dark") : nil
+    }
 
   func start() async {
     guard !starting, model == nil else { return }

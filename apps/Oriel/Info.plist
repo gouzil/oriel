@@ -4,6 +4,7 @@
     <key>CFBundleExecutable</key><string>Oriel</string>
     <key>CFBundleIdentifier</key><string>dev.oriel.app</string>
     <key>CFBundleName</key><string>Oriel</string>
+    <key>CFBundleIconFile</key><string>AppIcon-Light.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleVersion</key><string>1</string>

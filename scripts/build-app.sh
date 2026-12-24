@@ -39,6 +39,18 @@ fi
 "${compiler[@]}" "${common[@]}" "$src/App/LiveWindowPicker.swift" \
     "$src/App/OrielApp.swift" "$src/App/DevicesView.swift" -o "$app/MacOS/Oriel"
 cp apps/Oriel/Info.plist "$app/Info.plist"
+mkdir -p "$app/Resources"
+for variant in Light Dark; do
+    icon="AppIcon-$variant"
+    source_png="apps/Oriel/Resources/$icon.png"
+    iconset="$generated/$icon.iconset"
+    mkdir -p "$iconset"
+    for size in 16 32 128 256 512; do
+        sips -Z "$size" "$source_png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+        sips -Z "$((size * 2))" "$source_png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$iconset" -o "$app/Resources/$icon.icns"
+done
 dot_clean -m "$root/build/Oriel.app"
 codesign --force --sign "${CODE_SIGN_IDENTITY:--}" "$root/build/Oriel.app"
 echo "Built build/Oriel.app"
