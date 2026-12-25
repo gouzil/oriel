@@ -6,7 +6,8 @@ out="$root/build/picker"
 mkdir -p "$out"
 compiler=(xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos14.0")
 model=("$app/Sources/Sharing/Protocol.swift" "$app/Sources/Sharing/WindowPrivacy.swift"
-    "$app/Sources/Picker/WindowCatalog.swift" "$app/Preview/PickerExample.swift")
+    "$app/Sources/Picker/WindowCatalog.swift" "$app/Sources/Picker/ApplicationIcon.swift"
+    "$app/Preview/PickerExample.swift")
 if [[ ${1:-} == --test ]]; then
     "${compiler[@]}" "${model[@]}" "$app/Tests/PickerChecks.swift" -o "$out/picker-checks"
     exec "$out/picker-checks"

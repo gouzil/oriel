@@ -15,7 +15,8 @@ struct PickerExample {
     let brief = document("window-1", "交互说明.pdf")
     let proof = document("window-2", "版式校样.pdf")
     let draft = document("closed", "旧版草稿.pdf")
-    let note = WindowEntry(id: "window-1", title: "访谈提纲", applicationName: "备忘录")
+    let note = WindowEntry(
+      id: "window-1", title: "访谈提纲", applicationName: "备忘录", bundleID: "com.apple.Notes")
     func source(_ origin: PickerOrigin, _ entries: [WindowEntry]) -> PickerSource {
       let snapshot = AccessSnapshot(
         permissions: .init(recording: true, accessibility: false),

@@ -129,12 +129,25 @@ struct DevicesView: View {
       }
     }
     ForEach(access.viewableWindows) { item in
+      let window = item.window
       let authorized = item.control && model.features.contains(.windowControl)
       VStack(alignment: .leading, spacing: 8) {
-        Text(item.window.title)
-        HStack {
-          Text(authorized ? "已授权控制" : "只读").foregroundStyle(.secondary)
-          Spacer()
+        HStack(spacing: 10) {
+          ApplicationIconView(entry: window, size: 30)
+          VStack(alignment: .leading, spacing: 2) {
+            Text(window.windowTitle).fontWeight(.semibold).lineLimit(1)
+              .truncationMode(.middle)
+            Text(window.application).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+          }
+          Spacer(minLength: 6)
+          if authorized {
+            StatusPill(text: "已授权控制", tint: .accentColor)
+          } else {
+            StatusPill(text: "只读", tint: .secondary)
+          }
+        }
+        .help(window.title)
+        HStack(spacing: 8) {
           if model.features.contains(.scopedWindowVideo) {
             if model.isWatching(window: item.id) {
               if authorized {
@@ -206,27 +219,36 @@ private struct SourceView: View {
           let shared = access.windows.first { $0.id == window.id }
           VStack(alignment: .leading, spacing: 6) {
             Toggle(
-              window.title,
               isOn: Binding(
                 get: { shared != nil }, set: { host.allowViewing(window.id, allow: $0) })
-            )
+            ) {
+              HStack(spacing: 10) {
+                ApplicationIconView(entry: window, size: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(window.windowTitle).fontWeight(.semibold).lineLimit(1)
+                    .truncationMode(.middle)
+                  Text(window.application).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+              }
+            }
             .toggleStyle(.switch)
             .accessibilityLabel("允许查看 \(window.title)")
+            .help(window.title)
             if let shared {
               let canControl = model.features.contains(.windowControl)
               let authorized = canControl && shared.control
               HStack {
                 if authorized {
-                  VStack(alignment: .leading, spacing: 2) {
-                    Text("已授权控制").foregroundStyle(.secondary)
+                  VStack(alignment: .leading, spacing: 4) {
+                    StatusPill(text: "已授权控制", tint: .accentColor)
                     Text("对方可在接收窗口中操作此窗口")
                       .font(.caption)
                       .foregroundStyle(.secondary)
                   }
                 } else if shared.controlRequested && !shared.control {
-                  Text("对方请求控制").foregroundStyle(.secondary)
+                  StatusPill(text: "对方请求控制", tint: .orange)
                 } else {
-                  Text("只读").foregroundStyle(.secondary)
+                  StatusPill(text: "只读", tint: .secondary)
                 }
                 Spacer()
                 if shared.control {
@@ -303,5 +325,19 @@ private struct SourceView: View {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
       NSApplication.shared.terminate(nil)
     }
+  }
+}
+
+private struct StatusPill: View {
+  let text: String
+  let tint: Color
+
+  var body: some View {
+    HStack(spacing: 5) {
+      Circle().fill(tint).frame(width: 6, height: 6)
+      Text(text).font(.caption.weight(.medium)).foregroundStyle(.primary)
+    }
+    .padding(.horizontal, 8).padding(.vertical, 3)
+    .background(tint.opacity(0.12), in: Capsule())
   }
 }

@@ -58,6 +58,11 @@ private final class PickerPreview: NSObject, NSApplicationDelegate {
     let preview = PickerPreview()
     app.delegate = preview
     app.finishLaunching()
+    if rendering {
+      // README screenshots stay reproducible regardless of the local appearance.
+      app.appearance = NSAppearance(named: .aqua)
+      preview.window.appearance = NSAppearance(named: .aqua)
+    }
     preview.window.title = "Oriel 开发预览"
     preview.window.contentView = NSHostingView(rootView: PreviewPanel(model: preview.model))
     preview.window.isReleasedWhenClosed = false
