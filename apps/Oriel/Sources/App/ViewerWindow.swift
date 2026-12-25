@@ -31,7 +31,12 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   private var hasPresented = false
   private var acknowledgedRemoteAspect: CGFloat?
   private var customZoomItem: NSMenuItem?
+  private var lastLayoutFitFraction = ViewerVideoLayout.manualFitFraction
   private var appObservers: [NSObjectProtocol] = []
+  #if ORIEL_TESTING
+  private var focusedOverrideForTesting: Bool?
+  private var visibleFrameOverrideForTesting: NSRect?
+  #endif
 
   var canPresent: (@MainActor () -> Bool)?
   var onFirstPicture: (() -> Void)?
@@ -44,7 +49,12 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   var onRetryReconnect: (() -> Void)?
   var onEndReconnect: (() -> Void)?
 
-  var isFocused: Bool { window.isKeyWindow && NSApplication.shared.isActive }
+  var isFocused: Bool {
+    #if ORIEL_TESTING
+    if let focusedOverrideForTesting { return focusedOverrideForTesting }
+    #endif
+    return window.isKeyWindow && NSApplication.shared.isActive
+  }
 
   init(peer: String, windowTitle: String, pin: String, selectedAt: UInt64) {
     measurements = ViewerVideoMeasurements(selectedAt: selectedAt)
@@ -63,9 +73,11 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     window.isReleasedWhenClosed = false
     window.delegate = self
     window.titlebarAppearsTransparent = false
-    // Keep the minimum small enough to honor compact source windows after resize.
+    // Keep the minimum at the header's required width and a compact picture
+    // height; drag limits and layout clamping share the same floor.
     window.contentMinSize = NSSize(
-      width: 160, height: 120 + ViewerVideoLayout.headerHeight)
+      width: ViewerVideoLayout.minimumSurfaceSize.width,
+      height: ViewerVideoLayout.minimumSurfaceSize.height + ViewerVideoLayout.headerHeight)
     configureZoomButton()
     window.contentView = makeContent()
     applyControlState()
@@ -220,38 +232,48 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       width: content.width,
       height: max(0, content.height - ViewerVideoLayout.headerHeight))
     guard surfaceSize.width > 0, surfaceSize.height > 0 else { return }
-    if zoom.isAutomatic && control.authorized && isFocused {
-      // An authorized automatic viewer resizes the remote window to match.
+    if ViewerResizePolicy.resizesRemoteWindow(
+      zoom: zoom, authorized: control.authorized, focused: isFocused)
+    {
+      // An authorized, focused automatic viewer resizes the remote window to match.
       onResize?(surfaceSize)
       return
     }
-    // Read-only viewers and manual zoom scale only the picture; keep the
-    // remote window untouched and adopt the dragged scale.
-    guard let logical = logicalSize, logical.width > 0, logical.height > 0 else { return }
+    // Read-only viewers, manual zoom and unfocused drags scale only the
+    // picture; keep the remote window untouched and adopt the dragged scale.
+    guard let logical = pictureLogicalSize else { return }
     let scale = min(surfaceSize.width / logical.width, surfaceSize.height / logical.height)
     guard scale.isFinite, scale > 0 else { return }
-    zoom = .custom(min(4, max(0.25, scale)))
+    zoom = .custom(scale)
     applyPictureLayout(center: false)
   }
 
   func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-    // An authorized automatic viewer resizes the remote window to match; keep
-    // the drag inside the source's accepted size range.
-    if zoom.isAutomatic && control.authorized {
+    // Share the release predicate so the drag shape and release behavior cannot
+    // disagree when focus changes.
+    if ViewerResizePolicy.resizesRemoteWindow(
+      zoom: zoom, authorized: control.authorized, focused: isFocused)
+    {
+      // An authorized automatic viewer resizes the remote window to match; keep
+      // the drag inside the source's accepted size range and header width.
+      let minWidth = ViewerVideoLayout.minimumSurfaceSize.width
       let minHeight = 160 + titlebarHeight + ViewerVideoLayout.headerHeight
       let maxHeight = 4096 + titlebarHeight + ViewerVideoLayout.headerHeight
       return NSSize(
-        width: min(4096, max(240, frameSize.width)),
+        width: min(4096, max(minWidth, frameSize.width)),
         height: min(maxHeight, max(minHeight, frameSize.height)))
     }
-    // Manual zoom and read-only drags scale the picture instead, so keep its
-    // aspect and avoid black bars. The axis moved most drives the scale, so
-    // dragging a side edge works as well as a corner.
-    guard let aspect = pictureAspect() else { return frameSize }
+    // Manual zoom and read-only or unfocused drags scale the picture instead,
+    // so keep its aspect and avoid black bars. The axis moved most drives the
+    // scale, so dragging a side edge works as well as a corner. The minimum
+    // frame matches the minimum layout so releasing the drag does not jump.
+    guard let logical = pictureLogicalSize else { return frameSize }
+    let minimum = ViewerVideoLayout.minimumFrameSize(
+      logicalPoints: logical, chromeHeight: titlebarHeight)
     let size = ViewerVideoLayout.aspectLockedFrame(
-      proposed: frameSize, current: window.frame.size, aspect: aspect,
-      minWidth: window.contentMinSize.width,
-      minHeight: window.contentMinSize.height + titlebarHeight,
+      proposed: frameSize, current: window.frame.size,
+      aspect: logical.width / logical.height,
+      minWidth: minimum.width, minHeight: minimum.height,
       chromeHeight: titlebarHeight)
     return NSSize(width: size.width, height: size.height)
   }
@@ -269,18 +291,24 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     return scale > 0 ? scale : 2
   }
 
-  private func pictureAspect() -> CGFloat? {
-    let logical: CGSize?
-    if let logicalSize {
-      logical = logicalSize
-    } else if surface.videoSize.width > 0, surface.videoSize.height > 0 {
-      let scale = viewerBackingScale()
-      logical = CGSize(width: surface.videoSize.width / scale, height: surface.videoSize.height / scale)
-    } else {
-      logical = nil
+  private var visibleFrame: NSRect {
+    #if ORIEL_TESTING
+    if let visibleFrameOverrideForTesting { return visibleFrameOverrideForTesting }
+    #endif
+    return (window.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+  }
+
+  private var pictureLogicalSize: CGSize? {
+    if let logicalSize, logicalSize.width > 0, logicalSize.height > 0 {
+      return logicalSize
     }
-    guard let logical, logical.width > 0, logical.height > 0 else { return nil }
-    return logical.width / logical.height
+    if surface.videoSize.width > 0, surface.videoSize.height > 0 {
+      let scale = viewerBackingScale()
+      let logical = CGSize(
+        width: surface.videoSize.width / scale, height: surface.videoSize.height / scale)
+      if logical.width > 0, logical.height > 0 { return logical }
+    }
+    return nil
   }
 
   private func reportFocus() {
@@ -351,7 +379,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     zoomButton.toolTip =
       effectivePercent == requestedPercent
       ? "缩放比例 · \(requestedPercent)%（100% 为源窗口逻辑尺寸）"
-      : "缩放比例 · 已选 \(requestedPercent)%，受屏幕限制实际 \(effectivePercent)%"
+      : "缩放比例 · 已选 \(requestedPercent)%，受屏幕或最小窗口尺寸限制实际 \(effectivePercent)%"
   }
 
   private func installAppObservers() {
@@ -477,10 +505,10 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     applyPictureLayout(center: false)
   }
 
-  /// Snaps the window back to the current picture after a rejected resize.
+  /// Snaps the window back to the picture layout in effect before the drag.
   func restorePictureLayout() {
     guard hasPresented else { return }
-    applyPictureLayout(center: false)
+    applyPictureLayout(center: false, fitFraction: lastLayoutFitFraction)
   }
 
   private func applyPictureLayout(
@@ -496,7 +524,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     } else {
       return
     }
-    let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+    let visible = visibleFrame
     // After the first picture the user may have chosen a size (or the source
     // may have resized); use the full visible screen so the window does not
     // snap back when a layout is re-applied.
@@ -506,13 +534,14 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       fitFraction: fit, visibleFrame: visible.size,
       chromeHeight: titlebarHeight)
     guard result.contentSize.width > 0, result.contentSize.height > 0 else { return }
+    lastLayoutFitFraction = fit
     applyContentSize(result.contentSize, center: center)
     refreshZoomButton(
       requestedScale: zoom.requestedScale, effectiveScale: result.effectiveScale)
   }
 
   private func applyContentSize(_ content: CGSize, center: Bool) {
-    let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+    let visible = visibleFrame
     let oldFrame = window.frame
     window.setContentSize(content)
     let newFrame = window.frame
@@ -653,6 +682,29 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     ])
     return content
   }
+
+  #if ORIEL_TESTING
+  /// Puts a freshly created window into the state after its first picture so
+  /// checks can exercise live-resize and restore behavior without a decoder.
+  func prepareForTesting(
+    logical: CGSize, zoom: ViewerZoom, authorized: Bool, focused: Bool,
+    visibleFrame: NSRect
+  ) {
+    logicalSize = logical
+    geometryIsLive = true
+    hasPresented = true
+    self.zoom = zoom
+    control = ViewerControlState(authorized: authorized)
+    focusedOverrideForTesting = focused
+    visibleFrameOverrideForTesting = visibleFrame
+    applyPictureLayout(
+      center: true,
+      fitFraction: zoom.isAutomatic
+        ? ViewerVideoLayout.autoFitFraction : ViewerVideoLayout.manualFitFraction)
+  }
+
+  var zoomForTesting: ViewerZoom { zoom }
+  #endif
 }
 
 nonisolated enum ViewerZoom: Equatable {
@@ -669,6 +721,17 @@ nonisolated enum ViewerZoom: Equatable {
   var isAutomatic: Bool { self == .automatic }
 }
 
+nonisolated enum ViewerResizePolicy {
+  /// Dragging the viewer frame resizes the remote window only in automatic zoom
+  /// with authorized control and a focused viewer. Control events are
+  /// focus-gated, so manual, read-only and unfocused drags adjust the local
+  /// picture instead. Both `windowWillResize` and `windowDidEndLiveResize`
+  /// consult this single predicate so the drag and its release always agree.
+  static func resizesRemoteWindow(zoom: ViewerZoom, authorized: Bool, focused: Bool) -> Bool {
+    zoom.isAutomatic && authorized && focused
+  }
+}
+
 /// Pure layout math for sizing the viewer around the decoded picture. Sizes
 /// are expressed in logical points (the source window's frame size) rather
 /// than raw frame pixels, because capture pixels may be capped and the two
@@ -677,10 +740,38 @@ nonisolated enum ViewerVideoLayout {
   static let headerHeight: CGFloat = 44
   static let autoFitFraction: CGFloat = 0.86
   static let manualFitFraction: CGFloat = 1.0
+  /// Smallest picture surface that keeps the header usable and the picture
+  /// visible. Drag limits and layout clamping share this floor.
+  static let minimumSurfaceSize = CGSize(width: 260, height: 120)
 
   struct Result: Equatable {
     let contentSize: CGSize
     let effectiveScale: CGFloat
+  }
+
+  /// Smallest scale that keeps the picture at least `minimumSurfaceSize` while
+  /// preserving its aspect ratio.
+  static func minimumScale(for logicalPoints: CGSize) -> CGFloat {
+    guard logicalPoints.width.isFinite, logicalPoints.height.isFinite,
+      logicalPoints.width > 0, logicalPoints.height > 0
+    else { return 0 }
+    return max(
+      minimumSurfaceSize.width / logicalPoints.width,
+      minimumSurfaceSize.height / logicalPoints.height)
+  }
+
+  /// Smallest frame size for a manual/read-only drag of a picture with the
+  /// given logical size. The picture keeps its aspect ratio and stays at least
+  /// `minimumSurfaceSize`; the frame includes the header and title bar.
+  static func minimumFrameSize(logicalPoints: CGSize, chromeHeight: CGFloat) -> CGSize {
+    guard logicalPoints.width.isFinite, logicalPoints.height.isFinite,
+      logicalPoints.width > 0, logicalPoints.height > 0,
+      chromeHeight.isFinite, chromeHeight >= 0
+    else { return .zero }
+    let scale = minimumScale(for: logicalPoints)
+    return CGSize(
+      width: logicalPoints.width * scale,
+      height: logicalPoints.height * scale + chromeHeight + headerHeight)
   }
 
   static func result(
@@ -712,11 +803,14 @@ nonisolated enum ViewerVideoLayout {
     guard ratio.isFinite, ratio > 0 else {
       return Result(contentSize: .zero, effectiveScale: 0)
     }
+    // Never shrink below the shared minimum so a released drag and the layout
+    // it re-applies produce the same window size.
+    let scale = max(requestedScale * ratio, minimumScale(for: logicalPoints))
     return Result(
       contentSize: CGSize(
-        width: surface.width * ratio,
-        height: surface.height * ratio + headerHeight),
-      effectiveScale: requestedScale * ratio)
+        width: logicalPoints.width * scale,
+        height: logicalPoints.height * scale + headerHeight),
+      effectiveScale: scale)
   }
 
   /// Aspect-locked frame size for manual/read-only drags. Whichever axis the
@@ -739,9 +833,13 @@ nonisolated enum ViewerVideoLayout {
       return CGSize(width: max(minWidth, finalSurfaceHeight * aspect), height: height)
     }
     let height = max(proposed.height, minHeight)
-    let surfaceHeight = height - chromeHeight - headerHeight
+    let surfaceHeight = max(0, height - chromeHeight - headerHeight)
     guard surfaceHeight > 0 else { return proposed }
-    return CGSize(width: max(minWidth, surfaceHeight * aspect), height: height)
+    let width = max(minWidth, surfaceHeight * aspect)
+    // If the minimum width dominates, grow the height to keep the aspect ratio.
+    let finalSurfaceHeight = width / aspect
+    return CGSize(
+      width: width, height: finalSurfaceHeight + chromeHeight + headerHeight)
   }
 
   /// Fallback for sources that do not report logical geometry: treat the

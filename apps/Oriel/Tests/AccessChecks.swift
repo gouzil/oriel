@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 import ScreenCaptureKit
@@ -473,7 +474,7 @@ private enum AccessChecks {
     print("PASS  capture pixel size preserves window aspect inside the pixel budget")
   }
 
-  private static func checkViewerVideoLayout() {
+  @MainActor private static func checkViewerVideoLayout() {
     let visible = CGSize(width: 2560, height: 1409)
     func surface(_ content: CGSize) -> CGSize {
       CGSize(width: content.width, height: content.height - ViewerVideoLayout.headerHeight)
@@ -556,6 +557,175 @@ private enum AccessChecks {
     precondition(clamped.height == 192)
     precondition(abs(clamped.width / (clamped.height - 28 - 44) - 1.5) < 0.001)
     precondition(clamped.width >= 160)
+    // A minimum width that dominates still grows the height to keep the aspect.
+    let widthDominates = ViewerVideoLayout.aspectLockedFrame(
+      proposed: CGSize(width: 800, height: 200), current: CGSize(width: 800, height: 600),
+      aspect: 1.5, minWidth: 300, minHeight: 192, chromeHeight: 28)
+    precondition(widthDominates.width == 300)
+    precondition(abs(widthDominates.height - (300 / 1.5 + 28 + 44)) < 0.01)
+    // The minimum drag frame and the layout floor agree, so releasing a small
+    // drag does not bounce back up, and the width stays at the header minimum.
+    for logicalSize in [
+      CGSize(width: 1200, height: 700), CGSize(width: 2560, height: 1440),
+      CGSize(width: 400, height: 900), CGSize(width: 200, height: 150),
+    ] {
+      let chrome: CGFloat = 28
+      let minimum = ViewerVideoLayout.minimumFrameSize(
+        logicalPoints: logicalSize, chromeHeight: chrome)
+      precondition(minimum.width >= ViewerVideoLayout.minimumSurfaceSize.width - 0.001)
+      let minSurface = CGSize(
+        width: minimum.width,
+        height: minimum.height - chrome - ViewerVideoLayout.headerHeight)
+      precondition(minSurface.height >= ViewerVideoLayout.minimumSurfaceSize.height - 0.001)
+      precondition(
+        abs(minSurface.width / minSurface.height - logicalSize.width / logicalSize.height) < 0.001)
+      let scale = minSurface.width / logicalSize.width
+      let released = ViewerVideoLayout.result(
+        logicalPoints: logicalSize, requestedScale: scale,
+        fitFraction: ViewerVideoLayout.manualFitFraction,
+        visibleFrame: CGSize(width: 5000, height: 5000), chromeHeight: chrome)
+      precondition(abs(released.contentSize.width - minimum.width) < 0.01)
+      precondition(abs(released.contentSize.height - (minimum.height - chrome)) < 0.01)
+      precondition(abs(released.effectiveScale - scale) < 0.001)
+      let below = ViewerVideoLayout.result(
+        logicalPoints: logicalSize, requestedScale: 0.05,
+        fitFraction: ViewerVideoLayout.manualFitFraction,
+        visibleFrame: CGSize(width: 5000, height: 5000), chromeHeight: chrome)
+      precondition(below.contentSize.width >= ViewerVideoLayout.minimumSurfaceSize.width - 0.001)
+      precondition(abs(below.effectiveScale - scale) < 0.001)
+    }
+    // One predicate decides both the drag shape and the release behavior.
+    precondition(
+      ViewerResizePolicy.resizesRemoteWindow(zoom: .automatic, authorized: true, focused: true))
+    precondition(
+      !ViewerResizePolicy.resizesRemoteWindow(zoom: .automatic, authorized: true, focused: false))
+    precondition(
+      !ViewerResizePolicy.resizesRemoteWindow(zoom: .automatic, authorized: false, focused: true))
+    precondition(
+      !ViewerResizePolicy.resizesRemoteWindow(zoom: .custom(1), authorized: true, focused: true))
+
+    // Real ViewerWindow drag/release/restore behavior (no decoder required).
+    _ = NSApplication.shared
+    let windowVisible = NSRect(x: 0, y: 0, width: 2200, height: 1450)
+    func viewer(
+      _ logical: CGSize, zoom: ViewerZoom = .automatic, authorized: Bool, focused: Bool
+    ) -> ViewerWindow {
+      let window = ViewerWindow(peer: "Fixture", windowTitle: "Window", pin: "pin", selectedAt: 0)
+      window.prepareForTesting(
+        logical: logical, zoom: zoom, authorized: authorized, focused: focused,
+        visibleFrame: windowVisible)
+      return window
+    }
+    func chrome(_ window: ViewerWindow) -> CGFloat {
+      window.window.frame.height
+        - window.window.contentRect(forFrameRect: window.window.frame).height
+    }
+    func content(_ window: ViewerWindow) -> CGSize {
+      window.window.contentRect(forFrameRect: window.window.frame).size
+    }
+    func endLiveResize(_ window: ViewerWindow, frameSize: NSSize) {
+      window.window.setFrame(
+        NSRect(origin: window.window.frame.origin, size: frameSize), display: false)
+      window.windowDidEndLiveResize(
+        Notification(name: NSWindow.didEndLiveResizeNotification, object: window.window))
+    }
+    // Releasing a minimum drag keeps the minimum frame instead of bouncing.
+    for logicalSize in [
+      CGSize(width: 1200, height: 700), CGSize(width: 2560, height: 1440),
+      CGSize(width: 400, height: 900),
+    ] {
+      let window = viewer(logicalSize, authorized: false, focused: false)
+      let dragChrome = chrome(window)
+      let minimum = window.windowWillResize(window.window, to: NSSize(width: 1, height: 1))
+      endLiveResize(window, frameSize: minimum)
+      let after = window.window.frame.size
+      precondition(abs(after.width - minimum.width) < 1.01)
+      precondition(abs(after.height - minimum.height) < 1.01)
+      precondition(after.width >= ViewerVideoLayout.minimumSurfaceSize.width - 1.01)
+      let draggedSurface = CGSize(
+        width: minimum.width,
+        height: minimum.height - dragChrome - ViewerVideoLayout.headerHeight)
+      precondition(
+        abs(draggedSurface.width / draggedSurface.height - logicalSize.width / logicalSize.height)
+          < 0.001)
+      precondition(
+        abs(window.zoomForTesting.requestedScale - draggedSurface.width / logicalSize.width)
+          < 0.001)
+      let afterContent = content(window)
+      precondition(afterContent.width >= ViewerVideoLayout.minimumSurfaceSize.width - 1.01)
+      precondition(
+        afterContent.height - ViewerVideoLayout.headerHeight
+          >= ViewerVideoLayout.minimumSurfaceSize.height - 1.01)
+    }
+    // A rejected or revoked resize restores the pre-drag layout, including the
+    // first-picture 86% fit, instead of jumping to 100% of the visible frame.
+    let restoreViewer = viewer(
+      CGSize(width: 2000, height: 1200), zoom: .automatic, authorized: true, focused: true)
+    let initialContent = content(restoreViewer)
+    let restoreChrome = chrome(restoreViewer)
+    let manualFit = ViewerVideoLayout.result(
+      logicalPoints: CGSize(width: 2000, height: 1200), requestedScale: 1,
+      fitFraction: ViewerVideoLayout.manualFitFraction,
+      visibleFrame: windowVisible.size, chromeHeight: restoreChrome)
+    precondition(initialContent.width < manualFit.contentSize.width - 1)
+    var resizeRequests: [CGSize] = []
+    restoreViewer.onResize = { resizeRequests.append($0) }
+    let proposed = NSSize(width: 1700, height: 1100)
+    let allowed = restoreViewer.windowWillResize(restoreViewer.window, to: proposed)
+    precondition(abs(allowed.width - proposed.width) < 0.01)
+    precondition(abs(allowed.height - proposed.height) < 0.01)
+    endLiveResize(restoreViewer, frameSize: allowed)
+    precondition(resizeRequests.count == 1)
+    restoreViewer.restorePictureLayout()
+    let restored = content(restoreViewer)
+    precondition(abs(restored.width - initialContent.width) < 1.01)
+    precondition(abs(restored.height - initialContent.height) < 1.01)
+    precondition(restored.width < manualFit.contentSize.width - 1)
+    // After a later layout at 100%, restore follows that layout instead.
+    restoreViewer.updateGeometry(
+      SourceVideoGeometry(windowWidth: 2000, windowHeight: 1201, backingScale: 2))
+    let fullContent = content(restoreViewer)
+    precondition(fullContent.width > initialContent.width + 1)
+    var secondRequests: [CGSize] = []
+    restoreViewer.onResize = { secondRequests.append($0) }
+    let secondAllowed = restoreViewer.windowWillResize(
+      restoreViewer.window, to: NSSize(width: 1500, height: 900))
+    precondition(abs(secondAllowed.width - 1500) < 0.01)
+    precondition(abs(secondAllowed.height - 900) < 0.01)
+    endLiveResize(restoreViewer, frameSize: secondAllowed)
+    precondition(secondRequests.count == 1)
+    restoreViewer.restorePictureLayout()
+    let restoredFull = content(restoreViewer)
+    precondition(abs(restoredFull.width - fullContent.width) < 1.01)
+    precondition(abs(restoredFull.height - fullContent.height) < 1.01)
+    // Automatic + authorized resizes the remote window only while focused; an
+    // unfocused drag is a local aspect-locked zoom in both will/did callbacks.
+    let focusedViewer = viewer(
+      CGSize(width: 1200, height: 700), zoom: .automatic, authorized: true, focused: true)
+    var focusedRequests: [CGSize] = []
+    focusedViewer.onResize = { focusedRequests.append($0) }
+    let free = focusedViewer.windowWillResize(
+      focusedViewer.window, to: NSSize(width: 900, height: 500))
+    precondition(abs(free.width - 900) < 0.01)
+    precondition(abs(free.height - 500) < 0.01)
+    endLiveResize(focusedViewer, frameSize: free)
+    precondition(focusedRequests.count == 1)
+    let unfocusedViewer = viewer(
+      CGSize(width: 1200, height: 700), zoom: .automatic, authorized: true, focused: false)
+    let unfocusedChrome = chrome(unfocusedViewer)
+    var unfocusedRequests: [CGSize] = []
+    unfocusedViewer.onResize = { unfocusedRequests.append($0) }
+    let locked = unfocusedViewer.windowWillResize(
+      unfocusedViewer.window,
+      to: NSSize(width: 900, height: unfocusedViewer.window.frame.height))
+    precondition(abs(locked.width - 900) < 0.01)
+    precondition(
+      abs(locked.height - (900 * 700 / 1200 + unfocusedChrome + ViewerVideoLayout.headerHeight))
+        < 0.01)
+    endLiveResize(unfocusedViewer, frameSize: locked)
+    precondition(unfocusedRequests.isEmpty)
+    precondition(!unfocusedViewer.zoomForTesting.isAutomatic)
+    precondition(abs(unfocusedViewer.zoomForTesting.requestedScale - 0.75) < 0.01)
     precondition(
       !ViewerVideoLayout.needsAspectUpdate(
         current: CGSize(width: 2560, height: 1344), next: CGSize(width: 2560, height: 1345)))
@@ -619,6 +789,42 @@ private enum AccessChecks {
     precondition(!AXPressPolicy.isPressable(kAXStaticTextRole))
     precondition(!AXPressPolicy.isPressable("AXWebArea"))
     precondition(!AXPressPolicy.isPressable(nil))
+    // Routed pointer events carry the target window number so postToPid
+    // reaches the window instead of being discarded by AppKit.
+    let routedWindow: CGWindowID = 424242
+    let primaryHeight =
+      NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+    guard
+      let scroll = RoutedPointerEvents.scroll(
+        .scrollDown, at: CGPoint(x: 120, y: 80), window: routedWindow)
+    else { preconditionFailure("Unable to build a routed scroll event") }
+    precondition(
+      scroll.getIntegerValueField(RoutedPointerEvents.windowNumberField) == Int64(routedWindow))
+    precondition(abs(scroll.location.x - 120) < 0.01 && abs(scroll.location.y - 80) < 0.01)
+    let scrollEvent = NSEvent(cgEvent: scroll)
+    precondition(scrollEvent?.type == .scrollWheel)
+    precondition(scrollEvent?.windowNumber == Int(routedWindow))
+    precondition(scrollEvent?.scrollingDeltaY == -2)
+    precondition(abs((scrollEvent?.locationInWindow.x ?? 0) - 120) < 0.01)
+    precondition(abs((scrollEvent?.locationInWindow.y ?? 0) - (primaryHeight - 80)) < 0.01)
+    guard
+      let mouse = RoutedPointerEvents.mouse(
+        .leftMouseDown, at: CGPoint(x: 120, y: 80), window: routedWindow, clickCount: 2,
+        pressure: 1)
+    else { preconditionFailure("Unable to build a routed mouse event") }
+    precondition(
+      mouse.getIntegerValueField(RoutedPointerEvents.windowNumberField) == Int64(routedWindow))
+    precondition(
+      mouse.getIntegerValueField(.mouseEventWindowUnderMousePointer) == Int64(routedWindow))
+    precondition(
+      mouse.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent)
+        == Int64(routedWindow))
+    let mouseEvent = NSEvent(cgEvent: mouse)
+    precondition(mouseEvent?.type == .leftMouseDown)
+    precondition(mouseEvent?.windowNumber == Int(routedWindow))
+    precondition(mouseEvent?.clickCount == 2)
+    precondition(abs((mouseEvent?.locationInWindow.x ?? 0) - 120) < 0.01)
+    precondition(abs((mouseEvent?.locationInWindow.y ?? 0) - (primaryHeight - 80)) < 0.01)
     print("PASS  AX window matching requires a unique verifiable identity")
   }
 

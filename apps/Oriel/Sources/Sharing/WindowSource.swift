@@ -68,6 +68,63 @@ enum AXPressPolicy {
   }
 }
 
+/// Builds pointer events that name their target window. `CGEvent.postToPid`
+/// bypasses WindowServer routing, so a plain event arrives without a window
+/// number and AppKit discards it. NSEvent carries the window number for mouse
+/// events (and WebKit accepts synthesized events on an inactive window); scroll
+/// events are built directly and set the same CGEvent field.
+nonisolated enum RoutedPointerEvents {
+  /// CGEvent field 51 is the window number that `NSEvent(cgEvent:)` exposes as
+  /// `windowNumber`; CoreGraphics has no public `CGEventField` case for it.
+  static let windowNumberField = CGEventField(rawValue: 51)!
+
+  static func mouse(
+    _ type: NSEvent.EventType, at point: CGPoint, window: CGWindowID,
+    clickCount: Int, pressure: Float
+  ) -> CGEvent? {
+    // NSEvent screen coordinates start at the primary display's bottom-left,
+    // while AX, CGWindowList and CGEvent use top-left global coordinates.
+    // The target belongs to another process, so AppKit cannot resolve its
+    // frame and keeps `location` as screen coordinates (a same-process window
+    // number would make NSEvent treat `location` as window-local).
+    let primaryHeight =
+      NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+    let location = NSPoint(x: point.x, y: primaryHeight - point.y)
+    guard
+      let event = NSEvent.mouseEvent(
+        with: type, location: location, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: Int(window), context: nil, eventNumber: 0,
+        clickCount: clickCount, pressure: pressure),
+      let cg = event.cgEvent
+    else { return nil }
+    setWindow(cg, window)
+    cg.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window))
+    cg.setIntegerValueField(
+      .mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window))
+    return cg
+  }
+
+  static func scroll(
+    _ action: WindowControlAction, at point: CGPoint, window: CGWindowID
+  ) -> CGEvent? {
+    guard let source = CGEventSource(stateID: .privateState),
+      let event = CGEvent(
+        scrollWheelEvent2Source: source, units: .line, wheelCount: 1,
+        wheel1: action == .scrollUp ? 2 : -2, wheel2: 0, wheel3: 0)
+    else { return nil }
+    event.location = point
+    // Scroll events accept the window number field but ignore the mouse
+    // window-under-pointer fields, so field 51 is the routing value here.
+    setWindow(event, window)
+    return event
+  }
+
+  static func setWindow(_ event: CGEvent, _ window: CGWindowID) {
+    event.setIntegerValueField(windowNumberField, value: Int64(window))
+  }
+}
+
 private typealias AXWindowIDFunction = @convention(c) (
   AXUIElement, UnsafeMutablePointer<CGWindowID>
 ) -> AXError
@@ -564,44 +621,14 @@ final class MacWindows: WindowSource {
     attribute(element, kAXRoleAttribute) as? String
   }
 
-  /// Builds a mouse event that names its target window. CGEvent.postToPid
-  /// bypasses WindowServer routing, so a plain CGEvent arrives without a
-  /// window number and AppKit discards it; an NSEvent carries the window
-  /// number (and WebKit accepts synthesized events on an inactive window).
-  private func routedMouseEvent(
-    _ type: NSEvent.EventType, at point: CGPoint, window: CGWindowID,
-    clickCount: Int, pressure: Float
-  ) -> CGEvent? {
-    // NSEvent screen coordinates start at the primary display's bottom-left,
-    // while AX, CGWindowList and CGEvent use top-left global coordinates.
-    // The target belongs to another process, so AppKit cannot resolve its
-    // frame and keeps `location` as screen coordinates (a same-process window
-    // number would make NSEvent treat `location` as window-local).
-    let primaryHeight =
-      NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
-    let location = NSPoint(x: point.x, y: primaryHeight - point.y)
-    guard
-      let event = NSEvent.mouseEvent(
-        with: type, location: location, modifierFlags: [],
-        timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: Int(window), context: nil, eventNumber: 0,
-        clickCount: clickCount, pressure: pressure),
-      let cg = event.cgEvent
-    else { return nil }
-    cg.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window))
-    cg.setIntegerValueField(
-      .mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window))
-    return cg
-  }
-
   private func postClick(
     at point: CGPoint, window: CGWindowID, clickCount: Int, to pid: pid_t
   ) -> Bool {
     let count = min(3, max(1, clickCount))
     guard
-      let down = routedMouseEvent(
+      let down = RoutedPointerEvents.mouse(
         .leftMouseDown, at: point, window: window, clickCount: count, pressure: 1),
-      let up = routedMouseEvent(
+      let up = RoutedPointerEvents.mouse(
         .leftMouseUp, at: point, window: window, clickCount: count, pressure: 0)
     else { return false }
     down.postToPid(pid)
@@ -613,9 +640,9 @@ final class MacWindows: WindowSource {
     from start: CGPoint, to end: CGPoint, window: CGWindowID, pid: pid_t
   ) -> Bool {
     guard
-      let down = routedMouseEvent(
+      let down = RoutedPointerEvents.mouse(
         .leftMouseDown, at: start, window: window, clickCount: 1, pressure: 1),
-      let up = routedMouseEvent(
+      let up = RoutedPointerEvents.mouse(
         .leftMouseUp, at: end, window: window, clickCount: 1, pressure: 0)
     else { return false }
     var events: [CGEvent] = [down]
@@ -624,7 +651,7 @@ final class MacWindows: WindowSource {
       let point = CGPoint(
         x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
       guard
-        let drag = routedMouseEvent(
+        let drag = RoutedPointerEvents.mouse(
           .leftMouseDragged, at: point, window: window, clickCount: 1, pressure: 1)
       else { return false }
       events.append(drag)
@@ -637,15 +664,9 @@ final class MacWindows: WindowSource {
   private func postScroll(
     _ action: WindowControlAction, at point: CGPoint, window: CGWindowID, pid: pid_t
   ) -> Bool {
-    guard let source = CGEventSource(stateID: .privateState),
-      let event = CGEvent(
-        scrollWheelEvent2Source: source, units: .line, wheelCount: 1,
-        wheel1: action == .scrollUp ? 2 : -2, wheel2: 0, wheel3: 0)
-    else { return false }
-    event.location = point
-    event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window))
-    event.setIntegerValueField(
-      .mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window))
+    guard let event = RoutedPointerEvents.scroll(action, at: point, window: window) else {
+      return false
+    }
     event.postToPid(pid)
     return true
   }
