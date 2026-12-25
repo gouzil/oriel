@@ -24,6 +24,7 @@ final class SourceSession: ObservableObject {
     var qualityStatus: String?
     var controlGate = WindowControlState()
     var lastReportedControl: WindowControlResult?
+    var lastGeometry: SourceVideoGeometry?
 
     init(_ request: ScopedVideoRequest) {
       self.request = request
@@ -37,6 +38,9 @@ final class SourceSession: ObservableObject {
   private let features: SessionFeatures
   private let failed: (Error) -> Void
   private var controlled = Set<String>()
+  // Revision of the access snapshot that granted control for each window.
+  // Later unrelated access revisions must not invalidate control events.
+  private var controlGrantRevision: [String: UInt64] = [:]
   private var requested = Set<String>()
   private var polling: Task<Void, Never>?
   private var enumeration: Task<Void, Never>?
@@ -136,6 +140,7 @@ final class SourceSession: ObservableObject {
     access = nil
     requested.removeAll()
     controlled.removeAll()
+    controlGrantRevision.removeAll()
     videoStats = nil
     videoQualityStatus = nil
     videoProblem = nil
@@ -157,6 +162,7 @@ final class SourceSession: ObservableObject {
     requested.formIntersection(ids)
     controlled.formIntersection(ids)
     if !permissions.accessibility { controlled.removeAll() }
+    controlGrantRevision = controlGrantRevision.filter { controlled.contains($0.key) }
     for video in videos.values where !controlled.contains(video.request.id) {
       video.controlGate.reset()
       video.lastReportedControl = nil
@@ -212,6 +218,7 @@ final class SourceSession: ObservableObject {
         prepareWindowControl(id)
       } else {
         controlled.remove(id)
+        controlGrantRevision.removeValue(forKey: id)
         for video in videos.values where video.request.id == id {
           video.controlGate.reset()
           video.lastReportedControl = nil
@@ -220,6 +227,10 @@ final class SourceSession: ObservableObject {
       }
       requested.remove(id)
       try refreshAccess()
+      if allow {
+        // The snapshot just sent carried the new grant revision.
+        controlGrantRevision[id] = access?.revision ?? 0
+      }
     } catch { failed(error) }
   }
 
@@ -268,7 +279,12 @@ final class SourceSession: ObservableObject {
       pendingPreview = request
       if capture == nil { capture = Task { await servePreviews() } }
     case .controlRequest:
-      guard features.contains(.windowControl), let permitted, !permitted.control else { return }
+      guard features.contains(.windowControl) else { return }
+      // A request is only a pending flag with no side effect on the source
+      // window. Accept it under the current access snapshot even if an
+      // unrelated revision bump raced the receiver's request.
+      guard let current = access?.windows.first(where: { $0.id == request.id }),
+        !current.control else { return }
       requested.insert(request.id)
       try refreshAccess()
     case .input, .resize:
@@ -295,8 +311,10 @@ final class SourceSession: ObservableObject {
         outcome: .denied, message: "窗口未在共享"))
       return
     }
-    guard access?.revision == event.revision,
-      let shared = access?.windows.first(where: { $0.id == event.id }), shared.control else {
+    guard let shared = access?.windows.first(where: { $0.id == event.id }), shared.control,
+      ControlEventPolicy.accepts(
+        revision: event.revision, grantRevision: controlGrantRevision[event.id])
+    else {
       try sendControlResult(WindowControlResult(
         id: event.id, revision: event.revision, sequence: event.sequence,
         outcome: .denied, message: "窗口控制未授权或授权版本已变化"))
@@ -314,8 +332,10 @@ final class SourceSession: ObservableObject {
     }
     if event.action == .focus {
       let availability = await source.controlAvailability(event.id)
-      guard active, access?.revision == event.revision,
-        access?.windows.first(where: { $0.id == event.id })?.control == true,
+      guard active,
+        let current = access?.windows.first(where: { $0.id == event.id }), current.control,
+        ControlEventPolicy.accepts(
+          revision: event.revision, grantRevision: controlGrantRevision[event.id]),
         videos[video.request.stream] === video
       else { return }
       let result: WindowControlResult
@@ -345,11 +365,11 @@ final class SourceSession: ObservableObject {
       return
     }
     let result = await source.performControl(event)
+    try sendControlResult(result)
     if event.action == .resize, result.outcome == .applied,
       let width = result.width, let height = result.height {
       video.streamer?.windowDidResize(width: width, height: height)
     }
-    try sendControlResult(result)
   }
 
   // MARK: - Picture
@@ -459,14 +479,20 @@ final class SourceSession: ObservableObject {
             self?.videos[request.stream]?.qualityStatus = status
             self?.syncVideoSummary()
           }
+        },
+        onGeometry: { [weak self] geometry in
+          DispatchQueue.main.async { self?.geometryChanged(request, geometry) }
         })
       video.streamer = streamer
       try await streamer.start()
       guard !Task.isCancelled, isCurrent(request) else { return }
       try refreshAccess()
       guard !Task.isCancelled, isCurrent(request), videos[request.stream] === video else { return }
+      let geometry = streamer.currentGeometry()
+      if geometry.isValid { video.lastGeometry = geometry }
       try channel.send(.videoStarted, ScopedVideoStatus(
-        id: request.id, stream: request.stream, ok: true, message: ""))
+        id: request.id, stream: request.stream, ok: true, message: "",
+        geometry: geometry.isValid ? geometry : nil))
       guard videoScope.markReady(connection: videoLink, stream: request.stream) else { return }
       gate.open()
       observeActivation()
@@ -486,6 +512,17 @@ final class SourceSession: ObservableObject {
     guard isCurrent(request) else { return }
     stopVideo(stream: request.stream, notifyPeer: true, reason: message)
     videoProblem = message
+  }
+
+  private func geometryChanged(_ request: ScopedVideoRequest, _ geometry: SourceVideoGeometry) {
+    guard isCurrent(request), geometry.isValid, let video = videos[request.stream] else { return }
+    // Before videoStarted the initial geometry travels in the status message.
+    guard let previous = video.lastGeometry else { return }
+    guard previous != geometry else { return }
+    video.lastGeometry = geometry
+    try? channel.send(
+      .videoGeometry,
+      ScopedVideoGeometry(id: request.id, stream: request.stream, geometry: geometry))
   }
 
   private func stopVideos(forWindow id: String, notifyPeer: Bool) {

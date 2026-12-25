@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import ScreenCaptureKit
 import Security
@@ -47,7 +48,9 @@ private final class FixtureControlWindows: WindowSource {
   var permissions = Permissions(recording: true, accessibility: true)
   private(set) var events: [WindowControlEvent] = []
 
-  func windows() async throws -> [WindowEntry] { [.init(id: "A", title: "Controlled fixture")] }
+  func windows() async throws -> [WindowEntry] {
+    [.init(id: "A", title: "Controlled fixture"), .init(id: "B", title: "Fixture B")]
+  }
   func preview(_ id: String) async throws -> Data { Data("Synthetic \(id)".utf8) }
   func capture(_ id: String) async throws -> SCWindow { throw SharingError.unavailable }
   func prepareControl(_ id: String) async throws {}
@@ -492,6 +495,67 @@ private enum AccessChecks {
     precondition(
       ViewerVideoLayout.contentSize(videoPixels: .zero, backingScale: 2, visibleFrame: visible)
         == .zero)
+    // Logical points drive sizing, so a 2x source window on a 1x viewer stays 1:1.
+    let logical = CGSize(width: 1200, height: 700)
+    let manual = ViewerVideoLayout.result(
+      logicalPoints: logical, requestedScale: 1, fitFraction: ViewerVideoLayout.manualFitFraction,
+      visibleFrame: visible, chromeHeight: 28)
+    precondition(
+      manual.contentSize == CGSize(width: 1200, height: 700 + ViewerVideoLayout.headerHeight))
+    precondition(abs(manual.effectiveScale - 1) < 0.001)
+    let auto = ViewerVideoLayout.result(
+      logicalPoints: logical, requestedScale: 1, fitFraction: ViewerVideoLayout.autoFitFraction,
+      visibleFrame: visible, chromeHeight: 28)
+    precondition(auto.contentSize == manual.contentSize)
+    precondition(abs(auto.effectiveScale - 1) < 0.001)
+    let zoomed = ViewerVideoLayout.result(
+      logicalPoints: logical, requestedScale: 1.5,
+      fitFraction: ViewerVideoLayout.manualFitFraction,
+      visibleFrame: CGSize(width: 1440, height: 900), chromeHeight: 28)
+    precondition(zoomed.contentSize.height <= 900 - 28 + 0.01)
+    precondition(zoomed.effectiveScale > 1 && zoomed.effectiveScale < 1.5)
+    let smallManual = ViewerVideoLayout.result(
+      logicalPoints: CGSize(width: 400, height: 300), requestedScale: 1,
+      fitFraction: ViewerVideoLayout.manualFitFraction, visibleFrame: visible, chromeHeight: 28)
+    precondition(
+      smallManual.contentSize == CGSize(width: 400, height: 300 + ViewerVideoLayout.headerHeight))
+    precondition(ViewerZoom.automatic.requestedScale == 1)
+    precondition(ViewerZoom.custom(1.5).requestedScale == 1.5)
+    precondition(ViewerZoom.automatic.isAutomatic && !ViewerZoom.custom(1).isAutomatic)
+    precondition(
+      ViewerVideoLayout.result(
+        logicalPoints: .zero, requestedScale: 1, fitFraction: 1, visibleFrame: visible,
+        chromeHeight: 0
+      ).contentSize == .zero)
+    // Automatic fit leaves a margin on first presentation; manual 100% uses the full frame.
+    let large = CGSize(width: 2000, height: 1200)
+    let autoClamped = ViewerVideoLayout.result(
+      logicalPoints: large, requestedScale: 1, fitFraction: ViewerVideoLayout.autoFitFraction,
+      visibleFrame: visible, chromeHeight: 28)
+    let manualFull = ViewerVideoLayout.result(
+      logicalPoints: large, requestedScale: 1, fitFraction: ViewerVideoLayout.manualFitFraction,
+      visibleFrame: visible, chromeHeight: 28)
+    precondition(autoClamped.contentSize.height + 28 <= visible.height * 0.86 + 0.01)
+    precondition(manualFull.contentSize.height + 28 <= visible.height + 0.01)
+    precondition(autoClamped.contentSize.height < manualFull.contentSize.height)
+    precondition(autoClamped.effectiveScale < 1 && autoClamped.effectiveScale > 0.9)
+    // Dragging a side edge in manual/read-only mode zooms on that axis.
+    let horizontal = ViewerVideoLayout.aspectLockedFrame(
+      proposed: CGSize(width: 1000, height: 600), current: CGSize(width: 800, height: 600),
+      aspect: 1.5, minWidth: 160, minHeight: 192, chromeHeight: 28)
+    precondition(abs(horizontal.width - 1000) < 0.01)
+    precondition(abs(horizontal.height - (1000 / 1.5 + 28 + 44)) < 0.01)
+    let vertical = ViewerVideoLayout.aspectLockedFrame(
+      proposed: CGSize(width: 800, height: 700), current: CGSize(width: 800, height: 600),
+      aspect: 1.5, minWidth: 160, minHeight: 192, chromeHeight: 28)
+    precondition(abs(vertical.height - 700) < 0.01)
+    precondition(abs(vertical.width - (700 - 28 - 44) * 1.5) < 0.01)
+    let clamped = ViewerVideoLayout.aspectLockedFrame(
+      proposed: CGSize(width: 100, height: 600), current: CGSize(width: 800, height: 600),
+      aspect: 1.5, minWidth: 160, minHeight: 192, chromeHeight: 28)
+    precondition(clamped.height == 192)
+    precondition(abs(clamped.width / (clamped.height - 28 - 44) - 1.5) < 0.001)
+    precondition(clamped.width >= 160)
     precondition(
       !ViewerVideoLayout.needsAspectUpdate(
         current: CGSize(width: 2560, height: 1344), next: CGSize(width: 2560, height: 1345)))
@@ -545,6 +609,16 @@ private enum AccessChecks {
     precondition(
       SharingError.windowMismatch.localizedDescription
         != SharingError.invalidMessage.localizedDescription)
+    // Only actionable controls take AXPress; text and web content use a routed click.
+    precondition(AXPressPolicy.isPressable(kAXButtonRole))
+    precondition(AXPressPolicy.isPressable(kAXCheckBoxRole))
+    precondition(AXPressPolicy.isPressable("AXLink"))
+    precondition(AXPressPolicy.isPressable("AXSwitch"))
+    precondition(!AXPressPolicy.isPressable(kAXTextFieldRole))
+    precondition(!AXPressPolicy.isPressable(kAXTextAreaRole))
+    precondition(!AXPressPolicy.isPressable(kAXStaticTextRole))
+    precondition(!AXPressPolicy.isPressable("AXWebArea"))
+    precondition(!AXPressPolicy.isPressable(nil))
     print("PASS  AX window matching requires a unique verifiable identity")
   }
 
@@ -582,6 +656,23 @@ private enum AccessChecks {
     let protectedCopy = try decode.decode(
       ScopedVideoRequest.self, from: codec.encode(protected))
     precondition(protectedCopy == protected && protectedCopy.fec == true)
+    // Optional logical geometry travels with start and resize updates; older
+    // status messages without it still decode and fall back to frame pixels.
+    let geometry = SourceVideoGeometry(windowWidth: 1200, windowHeight: 700, backingScale: 2)
+    precondition(geometry.isValid && geometry.logicalSize == CGSize(width: 1200, height: 700))
+    precondition(
+      !SourceVideoGeometry(windowWidth: 0, windowHeight: 700, backingScale: 2).isValid)
+    let withGeometry = ScopedVideoStatus(
+      id: start.id, stream: start.stream, ok: true, message: "", geometry: geometry)
+    let geometryStatus = try decode.decode(ScopedVideoStatus.self, from: codec.encode(withGeometry))
+    precondition(geometryStatus == withGeometry && geometryStatus.geometry == geometry)
+    let update = ScopedVideoGeometry(id: start.id, stream: start.stream, geometry: geometry)
+    let updateCopy = try decode.decode(ScopedVideoGeometry.self, from: codec.encode(update))
+    precondition(updateCopy == update)
+    let legacy = try decode.decode(
+      ScopedVideoStatus.self,
+      from: Data(#"{"id":"Fixture B","stream":2,"ok":true,"message":""}"#.utf8))
+    precondition(legacy.geometry == nil)
     print("PASS  start, status and stop preserve scoped identity and optional FEC")
   }
 
@@ -591,7 +682,12 @@ private enum AccessChecks {
     let click = WindowControlEvent(
       id: "A", revision: 9, sequence: 3, action: .click, focused: true, x: 0.25, y: 0.75)
     let clickCopy = try decode.decode(WindowControlEvent.self, from: codec.encode(click))
-    precondition(clickCopy == click)
+    precondition(clickCopy == click && clickCopy.clickCount == nil)
+    let doubleClick = WindowControlEvent(
+      id: "A", revision: 9, sequence: 5, action: .click, focused: true, x: 0.25, y: 0.75,
+      clickCount: 2)
+    let doubleCopy = try decode.decode(WindowControlEvent.self, from: codec.encode(doubleClick))
+    precondition(doubleCopy == doubleClick && doubleCopy.clickCount == 2)
     let resize = WindowControlEvent(
       id: "A", revision: 9, sequence: 4, action: .resize, focused: true,
       width: 1280, height: 720)
@@ -635,6 +731,32 @@ private enum AccessChecks {
     precondition(state.accept(event(7, .click, focused: true)) == nil)
     state.reset()
     precondition(!state.focused && state.accept(event(1, .focus, focused: true)) == nil)
+    // Control stays valid from its grant revision until revoked; unrelated
+    // access bumps must not drop it, but older grants and missing grants do.
+    precondition(ControlEventPolicy.accepts(revision: 5, grantRevision: 5))
+    precondition(ControlEventPolicy.accepts(revision: 6, grantRevision: 5))
+    precondition(!ControlEventPolicy.accepts(revision: 4, grantRevision: 5))
+    precondition(!ControlEventPolicy.accepts(revision: 5, grantRevision: nil))
+    precondition(ControlResultPolicy.accepts(revision: 7, grantRevision: 5, authorized: true))
+    precondition(!ControlResultPolicy.accepts(revision: 4, grantRevision: 5, authorized: true))
+    precondition(ControlResultPolicy.accepts(revision: 4, grantRevision: nil, authorized: false))
+    let focusPaused = WindowControlResult(
+      id: "A", revision: 5, sequence: 2, outcome: .paused, message: "只读 · 接收窗口未聚焦")
+    precondition(
+      ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: true, authorized: true, lastFocusSent: nil))
+    precondition(
+      ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: true, authorized: true, lastFocusSent: false))
+    precondition(
+      !ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: true, authorized: true, lastFocusSent: true))
+    precondition(
+      !ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: false, authorized: true, lastFocusSent: nil))
+    precondition(
+      !ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: true, authorized: false, lastFocusSent: nil))
     print("PASS  control events reject replays and stay read-only without receiver focus")
   }
 
@@ -714,19 +836,23 @@ private enum AccessChecks {
     func send(_ event: WindowControlEvent) async throws -> WindowControlResult {
       try await session.receiveControl(
         event.action == .resize ? .resize : .input, body: encoder.encode(event))
-      let (raw, body) = try await viewer.receive()
-      precondition(raw == MessageKind.operationResult.rawValue)
-      return try decoder.decode(WindowControlResult.self, from: body)
+      while true {
+        let (raw, body) = try await viewer.receive()
+        if raw == MessageKind.controlStatus.rawValue { continue }
+        precondition(raw == MessageKind.operationResult.rawValue)
+        return try decoder.decode(WindowControlResult.self, from: body)
+      }
     }
     var sequence: UInt64 = 0
     func event(
       _ action: WindowControlAction, focused: Bool = true,
-      x: Double? = nil, y: Double? = nil, width: Double? = nil, height: Double? = nil
+      x: Double? = nil, y: Double? = nil, width: Double? = nil, height: Double? = nil,
+      clickCount: Int? = nil, revision: UInt64? = nil
     ) -> WindowControlEvent {
       sequence += 1
       return WindowControlEvent(
-        id: "A", revision: access.revision, sequence: sequence, action: action,
-        focused: focused, x: x, y: y, width: width, height: height)
+        id: "A", revision: revision ?? access.revision, sequence: sequence, action: action,
+        focused: focused, x: x, y: y, width: width, height: height, clickCount: clickCount)
     }
     let focusResult = try await send(event(.focus))
     precondition(focusResult.outcome == .applied)
@@ -749,6 +875,24 @@ private enum AccessChecks {
     let secondReplay = try await send(replay)
     precondition(secondReplay.outcome == .denied)
     precondition(windows.events.count == 4)
+    // An unrelated access revision bump must not drop a still-granted window.
+    let grantRevision = access.revision
+    session.allowViewing("B", allow: true)
+    let (bumpRaw, bumpBody) = try await viewer.receive()
+    precondition(bumpRaw == MessageKind.access.rawValue)
+    let bumped = try decoder.decode(AccessSnapshot.self, from: bumpBody)
+    precondition(bumped.revision > grantRevision)
+    precondition(bumped.windows.contains { $0.id == "A" && $0.control })
+    let staleRevisionClick = try await send(event(.click, x: 0.5, y: 0.5, clickCount: 2))
+    precondition(staleRevisionClick.outcome == .applied)
+    precondition(windows.events.count == 5)
+    // Revoking control rejects events created under the previous grant.
+    session.allowControl("A", allow: false)
+    let (revokeRaw, _) = try await viewer.receive()
+    precondition(revokeRaw == MessageKind.access.rawValue)
+    let revokedClick = try await send(event(.click, x: 0.5, y: 0.5))
+    precondition(revokedClick.outcome == .denied)
+    precondition(windows.events.count == 5)
     print("PASS  control loopback applies click and resize, pauses without focus and rejects replays")
   }
 
@@ -812,9 +956,12 @@ private enum AccessChecks {
         x: action == .click ? 0.5 : nil, y: action == .click ? 0.5 : nil)
       try await session.receiveControl(
         action == .resize ? .resize : .input, body: encoder.encode(event))
-      let (raw, body) = try await viewer.receive()
-      precondition(raw == MessageKind.operationResult.rawValue)
-      return try decoder.decode(WindowControlResult.self, from: body)
+      while true {
+        let (raw, body) = try await viewer.receive()
+        if raw == MessageKind.controlStatus.rawValue { continue }
+        precondition(raw == MessageKind.operationResult.rawValue)
+        return try decoder.decode(WindowControlResult.self, from: body)
+      }
     }
     let focus = try await send(.focus)
     precondition(focus.outcome == .unavailable)

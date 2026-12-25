@@ -56,6 +56,11 @@ final class SharingModel: ObservableObject {
   private var viewerProblemsByStream: [UInt64: String] = [:]
   private var controlStatusesByStream: [UInt64: WindowControlResult] = [:]
   private var nextControlSequence: UInt64 = 0
+  // Last focus state sent to the source per stream, and the access revision
+  // that granted control. Unrelated access revisions must not drop input.
+  private var sentFocus: [UInt64: Bool] = [:]
+  private var controlGrantRevisions: [UInt64: UInt64] = [:]
+  private var pendingResizeSequences: [UInt64: UInt64] = [:]
   private struct ReconnectContext {
     let target: DiscoveredMac
     let windows: [String: String]
@@ -261,6 +266,9 @@ final class SharingModel: ObservableObject {
     operationResult = nil
     controlStatus = nil
     nextControlSequence = 0
+    sentFocus.removeAll()
+    controlGrantRevisions.removeAll()
+    pendingResizeSequences.removeAll()
     features = []
     channel?.close()
     channel = nil
@@ -371,6 +379,9 @@ final class SharingModel: ObservableObject {
             videoScope.acceptStarted(connection: videoLink, stream: status.stream, ok: status.ok)
       else { return }
       if status.ok {
+        if let geometry = status.geometry, geometry.isValid {
+          session.window.updateGeometry(geometry)
+        }
         if let frame = pendingKeyframes.removeValue(forKey: status.stream) {
           receiveVideo(frame, from: videoLink)
         }
@@ -379,6 +390,11 @@ final class SharingModel: ObservableObject {
         notice = status.message
         stopViewer(stream: status.stream, notifySource: false)
       }
+    case (.viewer, .viewing, .videoGeometry):
+      let update = try decoder.decode(ScopedVideoGeometry.self, from: body)
+      guard let session = watched[update.stream], session.id == update.id,
+        update.geometry.isValid else { return }
+      session.window.updateGeometry(update.geometry)
     case (.viewer, .viewing, .videoStop):
       guard features.contains(.scopedWindowVideo) else { return }
       let stop = try decoder.decode(ScopedVideoStop.self, from: body)
@@ -431,6 +447,19 @@ final class SharingModel: ObservableObject {
       for (stream, session) in watched {
         guard let item = next.viewableWindows.first(where: { $0.id == session.id }) else { continue }
         let authorized = item.control && features.contains(.windowControl)
+        if authorized {
+          if controlGrantRevisions[stream] == nil {
+            controlGrantRevisions[stream] = next.revision
+          }
+        } else {
+          controlGrantRevisions.removeValue(forKey: stream)
+          sentFocus.removeValue(forKey: stream)
+          if pendingResizeSequences.removeValue(forKey: stream) != nil {
+            // Revocation can drop the in-flight resize result; restore the
+            // picture instead of leaving the window at an unconfirmed size.
+            session.window.restorePictureLayout()
+          }
+        }
         session.window.updateControl(viewerControlState(for: stream))
         if authorized, session.window.isFocused { sendFocus(true, stream: stream) }
         if !authorized { controlStatusesByStream.removeValue(forKey: stream) }
@@ -451,23 +480,22 @@ final class SharingModel: ObservableObject {
         let result = try? decoder.decode(WindowControlResult.self, from: body)
       {
         guard let session = watched.values.first(where: { $0.id == result.id }),
-          result.revision == access?.revision else { return }
-        controlStatusesByStream[session.stream] = result
-        session.window.updateControl(viewerControlState(for: session.stream))
-        if result.outcome == .applied, let width = result.width, let height = result.height {
-          session.window.applyRemoteSize(width: width, height: height)
-        }
-        syncWatchSummary()
+          let grant = controlGrantRevisions[session.stream],
+          ControlResultPolicy.accepts(
+            revision: result.revision, grantRevision: grant, authorized: true)
+        else { return }
+        applyControlResult(result, stream: session.stream)
       } else {
         operationResult = try decoder.decode(OperationResult.self, from: body)
       }
     case (.viewer, .viewing, .controlStatus):
       let result = try decoder.decode(WindowControlResult.self, from: body)
       guard let session = watched.values.first(where: { $0.id == result.id }),
-        result.revision == access?.revision else { return }
-      controlStatusesByStream[session.stream] = result
-      session.window.updateControl(viewerControlState(for: session.stream))
-      syncWatchSummary()
+        ControlResultPolicy.accepts(
+          revision: result.revision, grantRevision: controlGrantRevisions[session.stream],
+          authorized: controlGrantRevisions[session.stream] != nil)
+      else { return }
+      applyControlResult(result, stream: session.stream)
     default:
       throw SharingError.invalidMessage
     }
@@ -622,6 +650,9 @@ final class SharingModel: ObservableObject {
     viewerProblemsByStream.removeValue(forKey: stream)
     viewerStatsByStream.removeValue(forKey: stream)
     controlStatusesByStream.removeValue(forKey: stream)
+    sentFocus.removeValue(forKey: stream)
+    controlGrantRevisions.removeValue(forKey: stream)
+    pendingResizeSequences.removeValue(forKey: stream)
     syncWatchSummary()
     configureViewer(viewer, id: id, connection: connection, stream: stream)
     viewer.show()
@@ -659,8 +690,9 @@ final class SharingModel: ObservableObject {
         self?.syncWatchSummary()
       }
     }
-    viewer.onGesture = { [weak self] action, start, end in
-      self?.sendControl(action, stream: stream, start: start, end: end)
+    viewer.onGesture = { [weak self] action, start, end, clickCount in
+      self?.sendControl(
+        action, stream: stream, start: start, end: end, clickCount: clickCount)
     }
     viewer.onRequestControl = { [weak self] in
       self?.request(.controlRequest, window: id)
@@ -674,6 +706,9 @@ final class SharingModel: ObservableObject {
     viewer.onRetryReconnect = { [weak self] in self?.retryReconnectNow() }
     viewer.onEndReconnect = { [weak self] in self?.endReconnect() }
     viewer.updateControl(viewerControlState(for: stream))
+    if controlAuthorized(for: stream), controlGrantRevisions[stream] == nil {
+      controlGrantRevisions[stream] = access?.revision
+    }
     viewer.onClose = { [weak self] in
       guard self?.videoLink == connection, self?.watched[stream] != nil else { return }
       self?.stopViewer(stream: stream, notifySource: true)
@@ -739,6 +774,9 @@ final class SharingModel: ObservableObject {
     viewerStatsByStream.removeValue(forKey: stream)
     viewerProblemsByStream.removeValue(forKey: stream)
     controlStatusesByStream.removeValue(forKey: stream)
+    sentFocus.removeValue(forKey: stream)
+    controlGrantRevisions.removeValue(forKey: stream)
+    pendingResizeSequences.removeValue(forKey: stream)
     _ = videoScope.acceptStop(connection: videoLink, stream: stream)
     if notifySource {
       try? channel?.send(.videoStop, ScopedVideoStop(id: session.id, stream: stream))
@@ -762,6 +800,35 @@ final class SharingModel: ObservableObject {
     viewerStats = viewerStatsByStream[latest.stream]
     viewerProblem = viewerProblemsByStream[latest.stream]
     controlStatus = controlStatusesByStream[latest.stream]
+  }
+
+  private func applyControlResult(_ result: WindowControlResult, stream: UInt64) {
+    guard let session = watched[stream] else { return }
+    controlStatusesByStream[stream] = result
+    session.window.updateControl(viewerControlState(for: stream))
+    if result.outcome == .denied {
+      // A denied focus sync must be retried before the next gesture.
+      sentFocus[stream] = nil
+    } else if ControlResultPolicy.needsFocusResync(
+      result, viewerFocused: session.window.isFocused,
+      authorized: controlAuthorized(for: stream), lastFocusSent: sentFocus[stream])
+    {
+      // The source gate missed a focus change while our app was activating.
+      // Re-sync before the next click instead of silently ignoring gestures.
+      sentFocus[stream] = false
+      sendFocus(true, stream: stream)
+    }
+    if pendingResizeSequences[stream] == result.sequence {
+      pendingResizeSequences.removeValue(forKey: stream)
+      if result.outcome == .applied, let width = result.width, let height = result.height {
+        session.window.applyRemoteSize(width: width, height: height)
+      } else {
+        // The source refused the resize (or the result was rejected): snap the
+        // window back to the picture instead of leaving black bars.
+        session.window.restorePictureLayout()
+      }
+    }
+    syncWatchSummary()
   }
 
   private func scopedVideoRequest(
@@ -816,6 +883,9 @@ final class SharingModel: ObservableObject {
     viewerStatsByStream.removeAll()
     viewerProblemsByStream.removeAll()
     controlStatusesByStream.removeAll()
+    sentFocus.removeAll()
+    controlGrantRevisions.removeAll()
+    pendingResizeSequences.removeAll()
     syncWatchSummary()
     syncReconnectContextWindows()
   }
@@ -951,6 +1021,9 @@ final class SharingModel: ObservableObject {
     receiverStarted = false
     nextStream = 0
     nextControlSequence = 0
+    sentFocus.removeAll()
+    controlGrantRevisions.removeAll()
+    pendingResizeSequences.removeAll()
     features = []
     access = nil
     controlStatus = nil
@@ -981,6 +1054,9 @@ final class SharingModel: ObservableObject {
     viewerStatsByStream.removeValue(forKey: stream)
     viewerProblemsByStream.removeValue(forKey: stream)
     controlStatusesByStream.removeValue(forKey: stream)
+    sentFocus.removeValue(forKey: stream)
+    controlGrantRevisions.removeValue(forKey: stream)
+    pendingResizeSequences.removeValue(forKey: stream)
     configureViewer(viewer, id: entry.id, connection: connection, stream: stream)
     syncWatchSummary()
     do {
@@ -1071,6 +1147,9 @@ final class SharingModel: ObservableObject {
     viewerStatsByStream.removeAll()
     viewerProblemsByStream.removeAll()
     controlStatusesByStream.removeAll()
+    sentFocus.removeAll()
+    controlGrantRevisions.removeAll()
+    pendingResizeSequences.removeAll()
     syncWatchSummary()
   }
 
@@ -1122,19 +1201,33 @@ final class SharingModel: ObservableObject {
   private func sendControl(
     _ action: WindowControlAction, stream: UInt64? = nil, focused: Bool? = nil,
     start: CGPoint? = nil, end: CGPoint? = nil,
-    width: Double? = nil, height: Double? = nil
+    width: Double? = nil, height: Double? = nil,
+    clickCount: Int? = nil
   ) {
     guard let session = stream.flatMap({ watched[$0] }) ?? watched.values.max(by: { $0.stream < $1.stream }),
       controlAuthorized(for: session.stream), let access, let channel else { return }
     let isFocused = focused ?? session.window.isFocused
     guard action == .focus || isFocused else { return }
+    if action != .focus, isFocused, sentFocus[session.stream] != true {
+      // Window activation can deliver windowDidBecomeKey before the app is
+      // active. Re-send focus(true) ahead of the gesture so the source gate
+      // accepts the first click instead of silently pausing it.
+      sendFocus(true, stream: session.stream)
+    }
     guard nextControlSequence < UInt64.max else { return }
     nextControlSequence += 1
+    let sequence = nextControlSequence
     let event = WindowControlEvent(
-      id: session.id, revision: access.revision, sequence: nextControlSequence, action: action,
+      id: session.id, revision: access.revision, sequence: sequence, action: action,
       focused: isFocused, x: start.map { Double($0.x) }, y: start.map { Double($0.y) },
       endX: end.map { Double($0.x) }, endY: end.map { Double($0.y) },
-      width: width, height: height)
+      width: width, height: height, clickCount: clickCount)
+    if action == .focus {
+      sentFocus[session.stream] = isFocused
+    }
+    if action == .resize {
+      pendingResizeSequences[session.stream] = sequence
+    }
     do {
       try channel.send(action == .resize ? .resize : .input, event)
     } catch {

@@ -244,9 +244,17 @@ private struct SourceView: View {
                     Text("对方可在接收窗口中操作此窗口")
                       .font(.caption)
                       .foregroundStyle(.secondary)
+                    Text("请保持该窗口在最前且未被遮挡；在源机点按该窗口可恢复焦点")
+                      .font(.caption2)
+                      .foregroundStyle(.secondary)
                   }
                 } else if shared.controlRequested && !shared.control {
-                  StatusPill(text: "对方请求控制", tint: .orange)
+                  VStack(alignment: .leading, spacing: 4) {
+                    StatusPill(text: "对方请求控制", tint: .orange)
+                    Text("批准后请保持该窗口在最前且未被遮挡")
+                      .font(.caption2)
+                      .foregroundStyle(.secondary)
+                  }
                 } else {
                   StatusPill(text: "只读", tint: .secondary)
                 }

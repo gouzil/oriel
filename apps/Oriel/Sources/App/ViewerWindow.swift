@@ -17,6 +17,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   private let statusLabel = NSTextField(labelWithString: "连接中…")
   private let sourceLabel = NSTextField(labelWithString: "")
   private let controlButton = NSButton(title: "请求控制", target: nil, action: nil)
+  private let zoomButton = NSPopUpButton(frame: .zero, pullsDown: false)
   private let reconnectPanel = NSVisualEffectView()
   private let reconnectStack = NSStackView()
   private var measurements: ViewerVideoMeasurements
@@ -24,14 +25,19 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   private var closed = false
   private var control = ViewerControlState()
   private var reconnecting = false
+  private var zoom = ViewerZoom.automatic
+  private var logicalSize: CGSize?
+  private var geometryIsLive = false
+  private var hasPresented = false
   private var acknowledgedRemoteAspect: CGFloat?
+  private var customZoomItem: NSMenuItem?
   private var appObservers: [NSObjectProtocol] = []
 
   var canPresent: (@MainActor () -> Bool)?
   var onFirstPicture: (() -> Void)?
   var onClose: (() -> Void)?
   var onStats: ((VideoMetrics) -> Void)?
-  var onGesture: ((WindowControlAction, CGPoint, CGPoint?) -> Void)?
+  var onGesture: ((WindowControlAction, CGPoint, CGPoint?, Int) -> Void)?
   var onRequestControl: (() -> Void)?
   var onResize: ((CGSize) -> Void)?
   var onFocus: ((Bool) -> Void)?
@@ -60,11 +66,21 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     // Keep the minimum small enough to honor compact source windows after resize.
     window.contentMinSize = NSSize(
       width: 160, height: 120 + ViewerVideoLayout.headerHeight)
+    configureZoomButton()
     window.contentView = makeContent()
     applyControlState()
-    surface.onGesture = { [weak self] action, start, end in
+    surface.onGesture = { [weak self] action, start, end, clickCount in
       guard let self, self.control.authorized else { return }
-      self.onGesture?(action, start, end)
+      if self.isFocused {
+        self.onGesture?(action, start, end, clickCount)
+      } else if self.window.isKeyWindow {
+        // The click that activates the app can deliver mouseUp before
+        // didBecomeActive; retry on the next turn so the first click is not lost.
+        DispatchQueue.main.async { [weak self] in
+          guard let self, !self.closed, self.control.authorized, self.isFocused else { return }
+          self.onGesture?(action, start, end, clickCount)
+        }
+      }
     }
     decoder.onFrame = { [weak self] image, pts, _, epoch in
       self?.present(image, pts: pts, epoch: epoch)
@@ -98,7 +114,8 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 
   private func applyControlLabel() {
-    let state: String
+    var state: String
+    var failure = false
     if reconnecting {
       state = "正在重连"
     } else if !control.authorized {
@@ -106,12 +123,15 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     } else if let status = control.status, status.isRealFailure {
       let detail = status.readOnlyDetail
       state = detail.isEmpty ? "只读" : "只读 · \(detail)"
+      failure = true
     } else if isFocused {
       state = "可操作 · 点击画面控制"
     } else {
       state = "可操作 · 点击此窗口激活"
     }
     sourceLabel.stringValue = "来源 \(peer) · \(state)"
+    sourceLabel.toolTip = failure ? state : nil
+    sourceLabel.textColor = failure ? .systemOrange : .secondaryLabelColor
   }
 
   private func applyControlButton() {
@@ -135,6 +155,8 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   func beginReconnecting() {
     guard !closed else { return }
     reconnecting = true
+    hasPresented = false
+    geometryIsLive = false
     acknowledgedRemoteAspect = nil
     decoder.invalidate()
     surface.clear()
@@ -148,6 +170,8 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   func prepareForReconnect(selectedAt: UInt64) {
     measurements = ViewerVideoMeasurements(selectedAt: selectedAt)
     reconnecting = true
+    hasPresented = false
+    geometryIsLive = false
     acknowledgedRemoteAspect = nil
     decoder.invalidate()
     surface.clear()
@@ -189,23 +213,74 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
 
   func windowDidBecomeKey(_ notification: Notification) { reportFocus() }
   func windowDidResignKey(_ notification: Notification) { reportFocus() }
+
   func windowDidEndLiveResize(_ notification: Notification) {
-    onResize?(surface.bounds.size)
+    let content = windowContentSize
+    let surfaceSize = CGSize(
+      width: content.width,
+      height: max(0, content.height - ViewerVideoLayout.headerHeight))
+    guard surfaceSize.width > 0, surfaceSize.height > 0 else { return }
+    if zoom.isAutomatic && control.authorized && isFocused {
+      // An authorized automatic viewer resizes the remote window to match.
+      onResize?(surfaceSize)
+      return
+    }
+    // Read-only viewers and manual zoom scale only the picture; keep the
+    // remote window untouched and adopt the dragged scale.
+    guard let logical = logicalSize, logical.width > 0, logical.height > 0 else { return }
+    let scale = min(surfaceSize.width / logical.width, surfaceSize.height / logical.height)
+    guard scale.isFinite, scale > 0 else { return }
+    zoom = .custom(min(4, max(0.25, scale)))
+    applyPictureLayout(center: false)
   }
 
   func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-    // A read-only viewer cannot resize the source window, so another aspect
-    // would only add black bars. Keep the picture aspect until control is granted.
-    guard !control.authorized, surface.videoSize.width > 0, surface.videoSize.height > 0,
-      let content = window.contentView
-    else { return frameSize }
-    let chrome = window.frame.height - content.bounds.height
-    let height = max(frameSize.height, window.contentMinSize.height + chrome)
-    let surfaceHeight = height - chrome - ViewerVideoLayout.headerHeight
-    guard surfaceHeight > 0 else { return frameSize }
-    let aspect = surface.videoSize.width / surface.videoSize.height
-    return NSSize(
-      width: max(window.contentMinSize.width, surfaceHeight * aspect), height: height)
+    // An authorized automatic viewer resizes the remote window to match; keep
+    // the drag inside the source's accepted size range.
+    if zoom.isAutomatic && control.authorized {
+      let minHeight = 160 + titlebarHeight + ViewerVideoLayout.headerHeight
+      let maxHeight = 4096 + titlebarHeight + ViewerVideoLayout.headerHeight
+      return NSSize(
+        width: min(4096, max(240, frameSize.width)),
+        height: min(maxHeight, max(minHeight, frameSize.height)))
+    }
+    // Manual zoom and read-only drags scale the picture instead, so keep its
+    // aspect and avoid black bars. The axis moved most drives the scale, so
+    // dragging a side edge works as well as a corner.
+    guard let aspect = pictureAspect() else { return frameSize }
+    let size = ViewerVideoLayout.aspectLockedFrame(
+      proposed: frameSize, current: window.frame.size, aspect: aspect,
+      minWidth: window.contentMinSize.width,
+      minHeight: window.contentMinSize.height + titlebarHeight,
+      chromeHeight: titlebarHeight)
+    return NSSize(width: size.width, height: size.height)
+  }
+
+  private var windowContentSize: CGSize {
+    window.contentRect(forFrameRect: window.frame).size
+  }
+
+  private var titlebarHeight: CGFloat {
+    max(0, window.frame.height - windowContentSize.height)
+  }
+
+  private func viewerBackingScale() -> CGFloat {
+    let scale = (window.screen ?? NSScreen.main)?.backingScaleFactor ?? 2
+    return scale > 0 ? scale : 2
+  }
+
+  private func pictureAspect() -> CGFloat? {
+    let logical: CGSize?
+    if let logicalSize {
+      logical = logicalSize
+    } else if surface.videoSize.width > 0, surface.videoSize.height > 0 {
+      let scale = viewerBackingScale()
+      logical = CGSize(width: surface.videoSize.width / scale, height: surface.videoSize.height / scale)
+    } else {
+      logical = nil
+    }
+    guard let logical, logical.width > 0, logical.height > 0 else { return nil }
+    return logical.width / logical.height
   }
 
   private func reportFocus() {
@@ -217,6 +292,67 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   @objc private func requestControl() { onRequestControl?() }
   @objc private func retryReconnect() { onRetryReconnect?() }
   @objc private func endReconnect() { onEndReconnect?() }
+
+  @objc private func zoomSelectionChanged(_ sender: NSPopUpButton) {
+    let tag = sender.selectedTag()
+    if tag == 0 {
+      zoom = .automatic
+    } else if tag > 0 {
+      zoom = .custom(CGFloat(tag) / 100)
+    } else {
+      // The custom item already reflects the current dragged scale.
+      return
+    }
+    applyPictureLayout(center: false)
+  }
+
+  private func configureZoomButton() {
+    zoomButton.controlSize = .small
+    zoomButton.font = .systemFont(ofSize: 11)
+    zoomButton.target = self
+    zoomButton.action = #selector(zoomSelectionChanged(_:))
+    zoomButton.setContentHuggingPriority(.required, for: .horizontal)
+    zoomButton.addItem(withTitle: "自动")
+    zoomButton.item(at: 0)?.tag = 0
+    for percent in [50, 75, 100, 125, 150, 200] {
+      zoomButton.addItem(withTitle: "\(percent)%")
+      zoomButton.lastItem?.tag = percent
+    }
+    zoomButton.addItem(withTitle: "自定义")
+    customZoomItem = zoomButton.lastItem
+    customZoomItem?.tag = -1
+    customZoomItem?.isEnabled = false
+    zoomButton.toolTip = "缩放比例 · 100% 为源窗口逻辑尺寸"
+    zoomButton.selectItem(at: 0)
+  }
+
+  private func refreshZoomButton(requestedScale: CGFloat, effectiveScale: CGFloat) {
+    guard requestedScale.isFinite, requestedScale > 0 else { return }
+    let requestedPercent = max(10, min(999, Int((requestedScale * 100).rounded())))
+    let effectivePercent = max(10, min(999, Int((effectiveScale * 100).rounded())))
+    if zoom.isAutomatic {
+      zoomButton.selectItem(at: 0)
+      customZoomItem?.title = "自定义"
+      customZoomItem?.isEnabled = false
+      zoomButton.toolTip = "缩放比例 · 自动（当前 \(effectivePercent)%）"
+      return
+    }
+    let index = zoomButton.indexOfItem(withTag: requestedPercent)
+    if index >= 0, index < zoomButton.numberOfItems {
+      // Drop any stale dragged percentage so selecting it later is not a no-op.
+      customZoomItem?.title = "自定义"
+      customZoomItem?.isEnabled = false
+      zoomButton.selectItem(at: index)
+    } else {
+      customZoomItem?.title = "\(requestedPercent)%"
+      customZoomItem?.isEnabled = true
+      if let customZoomItem { zoomButton.select(customZoomItem) }
+    }
+    zoomButton.toolTip =
+      effectivePercent == requestedPercent
+      ? "缩放比例 · \(requestedPercent)%（100% 为源窗口逻辑尺寸）"
+      : "缩放比例 · 已选 \(requestedPercent)%，受屏幕限制实际 \(effectivePercent)%"
+  }
 
   private func installAppObservers() {
     guard appObservers.isEmpty else { return }
@@ -247,28 +383,52 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       let now = VideoStatistics.now()
       if self.measurements.recordEnqueue(at: now) {
         self.surface.videoSize = pixelSize
+        self.hasPresented = true
+        if !self.geometryIsLive || self.logicalSize == nil {
+          let scale = self.viewerBackingScale()
+          self.logicalSize = CGSize(
+            width: pixelSize.width / scale, height: pixelSize.height / scale)
+        }
         self.reconnecting = false
         self.reconnectPanel.isHidden = true
         self.applyControlState()
         self.onFirstPicture?()
         self.publish(at: now)
-        self.sizeToVideo(
-          width: Int(pixelSize.width), height: Int(pixelSize.height), center: true)
+        self.applyPictureLayout(
+          center: true, pixelSize: pixelSize,
+          fitFraction: self.zoom.isAutomatic
+            ? ViewerVideoLayout.autoFitFraction : ViewerVideoLayout.manualFitFraction)
         self.window.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
         self.startTimer()
       } else if pixelSize != self.surface.videoSize {
         let previous = self.surface.videoSize
-        let matchesAcknowledged = self.matchesAcknowledgedAspect(pixelSize)
         self.surface.videoSize = pixelSize
-        if matchesAcknowledged {
+        if self.geometryIsLive {
+          // New sources send logical geometry when the capture size changes;
+          // wait for it instead of deriving scale from capped frame pixels.
+          return
+        }
+        if self.matchesAcknowledgedAspect(pixelSize) {
           self.acknowledgedRemoteAspect = nil
-        } else if ViewerVideoLayout.needsAspectUpdate(current: previous, next: pixelSize) {
-          self.sizeToVideo(
-            width: Int(pixelSize.width), height: Int(pixelSize.height), center: false)
+          return
+        }
+        let scale = self.viewerBackingScale()
+        let logical = CGSize(width: pixelSize.width / scale, height: pixelSize.height / scale)
+        self.logicalSize = logical
+        if ViewerVideoLayout.needsAspectUpdate(current: previous, next: pixelSize) {
+          self.applyPictureLayout(center: false, pixelSize: pixelSize)
         }
       }
     }
+  }
+
+  private func matchesAcknowledgedAspect(_ size: CGSize) -> Bool {
+    guard let acknowledged = acknowledgedRemoteAspect,
+      size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0
+    else { return false }
+    return !ViewerVideoLayout.needsAspectUpdate(
+      current: CGSize(width: acknowledged, height: 1), next: size)
   }
 
   private func sampleBuffer(_ image: CVImageBuffer, pts: CMTime) -> CMSampleBuffer? {
@@ -292,38 +452,63 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     return sample
   }
 
-  private func sizeToVideo(width: Int, height: Int, center: Bool) {
+  /// Applies logical geometry reported by the source. It is authoritative for
+  /// window sizing because frame pixels can be capped and display scales differ.
+  func updateGeometry(_ geometry: SourceVideoGeometry) {
+    guard geometry.isValid else { return }
+    let changed = logicalSize != geometry.logicalSize
+    logicalSize = geometry.logicalSize
+    geometryIsLive = true
     acknowledgedRemoteAspect = nil
-    let screen = window.screen ?? NSScreen.main
-    let visible = screen?.visibleFrame ?? .zero
-    let scale = screen?.backingScaleFactor ?? 2
-    let content = ViewerVideoLayout.contentSize(
-      videoPixels: CGSize(width: width, height: height),
-      backingScale: scale, visibleFrame: visible.size)
-    guard content.width > 0, content.height > 0 else { return }
-    applyContentSize(content, center: center)
+    guard hasPresented, changed else { return }
+    applyPictureLayout(center: false)
   }
 
-  private func matchesAcknowledgedAspect(_ size: CGSize) -> Bool {
-    guard let acknowledged = acknowledgedRemoteAspect,
-      size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0
-    else { return false }
-    return !ViewerVideoLayout.needsAspectUpdate(
-      current: CGSize(width: acknowledged, height: 1), next: size)
-  }
-
-  /// Applies the actual window size reported by the source after a resize.
+  /// Applies the actual logical frame size reported by the source after resize.
   func applyRemoteSize(width: Double, height: Double) {
     guard width.isFinite, height.isFinite, width >= 160, height >= 120 else { return }
+    logicalSize = CGSize(width: width, height: height)
+    if !geometryIsLive {
+      // Older sources report no live geometry; remember the acknowledged
+      // aspect so the matching frame does not shrink the window again.
+      acknowledgedRemoteAspect = CGFloat(width / height)
+    }
+    guard hasPresented else { return }
+    applyPictureLayout(center: false)
+  }
+
+  /// Snaps the window back to the current picture after a rejected resize.
+  func restorePictureLayout() {
+    guard hasPresented else { return }
+    applyPictureLayout(center: false)
+  }
+
+  private func applyPictureLayout(
+    center: Bool, pixelSize: CGSize? = nil, fitFraction: CGFloat? = nil
+  ) {
+    let pixels = pixelSize ?? surface.videoSize
+    let scale = viewerBackingScale()
+    let logical: CGSize
+    if let logicalSize, logicalSize.width > 0, logicalSize.height > 0 {
+      logical = logicalSize
+    } else if pixels.width > 0, pixels.height > 0 {
+      logical = CGSize(width: pixels.width / scale, height: pixels.height / scale)
+    } else {
+      return
+    }
     let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? .zero
-    let content = ViewerVideoLayout.contentSize(
-      videoPixels: CGSize(width: width, height: height), backingScale: 1,
-      visibleFrame: visible.size)
-    guard content.width > 0, content.height > 0 else { return }
-    // The next decoded frame may be capped by capture limits; remember the
-    // acknowledged aspect so a matching frame does not shrink the window.
-    acknowledgedRemoteAspect = CGFloat(width / height)
-    applyContentSize(content, center: false)
+    // After the first picture the user may have chosen a size (or the source
+    // may have resized); use the full visible screen so the window does not
+    // snap back when a layout is re-applied.
+    let fit = fitFraction ?? ViewerVideoLayout.manualFitFraction
+    let result = ViewerVideoLayout.result(
+      logicalPoints: logical, requestedScale: zoom.requestedScale,
+      fitFraction: fit, visibleFrame: visible.size,
+      chromeHeight: titlebarHeight)
+    guard result.contentSize.width > 0, result.contentSize.height > 0 else { return }
+    applyContentSize(result.contentSize, center: center)
+    refreshZoomButton(
+      requestedScale: zoom.requestedScale, effectiveScale: result.effectiveScale)
   }
 
   private func applyContentSize(_ content: CGSize, center: Bool) {
@@ -384,6 +569,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
     statusLabel.textColor = .secondaryLabelColor
     statusLabel.lineBreakMode = .byTruncatingTail
+    statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
     controlButton.target = self
     controlButton.action = #selector(requestControl)
@@ -391,7 +577,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     controlButton.font = .systemFont(ofSize: 11)
     controlButton.setContentHuggingPriority(.required, for: .horizontal)
     controlButton.isHidden = true
-    let headerTrailing = NSStackView(views: [controlButton, statusLabel])
+    let headerTrailing = NSStackView(views: [zoomButton, controlButton, statusLabel])
     headerTrailing.orientation = .horizontal
     headerTrailing.alignment = .centerY
     headerTrailing.spacing = 10
@@ -401,8 +587,12 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     labels.orientation = .vertical
     labels.alignment = .leading
     labels.spacing = 1
+    labels.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    zoomButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-    for view in [header, badge, labels, controlButton, statusLabel, headerTrailing] as [NSView] {
+    for view in [header, badge, labels, zoomButton, controlButton, statusLabel, headerTrailing] as [NSView] {
       view.translatesAutoresizingMaskIntoConstraints = false
     }
     content.addSubview(header)
@@ -465,11 +655,97 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 }
 
-/// Pure layout math for sizing the viewer around the decoded picture. The
-/// header is chrome and is added after scaling the video surface.
+nonisolated enum ViewerZoom: Equatable {
+  case automatic
+  case custom(CGFloat)
+
+  var requestedScale: CGFloat {
+    switch self {
+    case .automatic: return 1
+    case .custom(let scale): return scale
+    }
+  }
+
+  var isAutomatic: Bool { self == .automatic }
+}
+
+/// Pure layout math for sizing the viewer around the decoded picture. Sizes
+/// are expressed in logical points (the source window's frame size) rather
+/// than raw frame pixels, because capture pixels may be capped and the two
+/// Macs may use different display backing scales.
 nonisolated enum ViewerVideoLayout {
   static let headerHeight: CGFloat = 44
+  static let autoFitFraction: CGFloat = 0.86
+  static let manualFitFraction: CGFloat = 1.0
 
+  struct Result: Equatable {
+    let contentSize: CGSize
+    let effectiveScale: CGFloat
+  }
+
+  static func result(
+    logicalPoints: CGSize, requestedScale: CGFloat, fitFraction: CGFloat,
+    visibleFrame: CGSize, chromeHeight: CGFloat
+  ) -> Result {
+    guard logicalPoints.width.isFinite, logicalPoints.height.isFinite,
+      logicalPoints.width > 0, logicalPoints.height > 0,
+      requestedScale.isFinite, requestedScale > 0,
+      fitFraction.isFinite, fitFraction > 0,
+      visibleFrame.width.isFinite, visibleFrame.height.isFinite,
+      chromeHeight.isFinite, chromeHeight >= 0
+    else { return Result(contentSize: .zero, effectiveScale: 0) }
+    let surface = CGSize(
+      width: logicalPoints.width * requestedScale,
+      height: logicalPoints.height * requestedScale)
+    guard surface.width > 0, surface.height > 0 else {
+      return Result(contentSize: .zero, effectiveScale: 0)
+    }
+    let limit = CGSize(
+      width: max(360, visibleFrame.width * fitFraction),
+      height: max(280, visibleFrame.height * fitFraction))
+    let maxSurfaceWidth = limit.width
+    let maxSurfaceHeight = limit.height - chromeHeight - headerHeight
+    guard maxSurfaceWidth > 0, maxSurfaceHeight > 0 else {
+      return Result(contentSize: .zero, effectiveScale: 0)
+    }
+    let ratio = min(1, min(maxSurfaceWidth / surface.width, maxSurfaceHeight / surface.height))
+    guard ratio.isFinite, ratio > 0 else {
+      return Result(contentSize: .zero, effectiveScale: 0)
+    }
+    return Result(
+      contentSize: CGSize(
+        width: surface.width * ratio,
+        height: surface.height * ratio + headerHeight),
+      effectiveScale: requestedScale * ratio)
+  }
+
+  /// Aspect-locked frame size for manual/read-only drags. Whichever axis the
+  /// pointer moved more drives the result, so horizontal edges also zoom.
+  static func aspectLockedFrame(
+    proposed: CGSize, current: CGSize, aspect: CGFloat,
+    minWidth: CGFloat, minHeight: CGFloat, chromeHeight: CGFloat
+  ) -> CGSize {
+    guard aspect.isFinite, aspect > 0, minWidth > 0, minHeight > 0,
+      chromeHeight.isFinite, chromeHeight >= 0,
+      proposed.width.isFinite, proposed.height.isFinite,
+      current.width.isFinite, current.height.isFinite
+    else { return proposed }
+    let widthDriven = abs(proposed.width - current.width) > abs(proposed.height - current.height)
+    if widthDriven {
+      let width = max(minWidth, proposed.width)
+      let surfaceHeight = max(0, width / aspect)
+      let height = max(minHeight, surfaceHeight + chromeHeight + headerHeight)
+      let finalSurfaceHeight = max(0, height - chromeHeight - headerHeight)
+      return CGSize(width: max(minWidth, finalSurfaceHeight * aspect), height: height)
+    }
+    let height = max(proposed.height, minHeight)
+    let surfaceHeight = height - chromeHeight - headerHeight
+    guard surfaceHeight > 0 else { return proposed }
+    return CGSize(width: max(minWidth, surfaceHeight * aspect), height: height)
+  }
+
+  /// Fallback for sources that do not report logical geometry: treat the
+  /// frame pixels as 1:1 with the viewer display's physical pixels.
   static func contentSize(
     videoPixels: CGSize, backingScale: CGFloat, visibleFrame: CGSize
   ) -> CGSize {
@@ -477,19 +753,13 @@ nonisolated enum ViewerVideoLayout {
       videoPixels.width.isFinite, videoPixels.height.isFinite,
       visibleFrame.width.isFinite, visibleFrame.height.isFinite
     else { return .zero }
-    let surface = CGSize(
+    let logical = CGSize(
       width: videoPixels.width / backingScale,
       height: videoPixels.height / backingScale)
-    guard surface.width > 0, surface.height > 0 else { return .zero }
-    let limit = CGSize(
-      width: max(360, visibleFrame.width * 0.86),
-      height: max(280, visibleFrame.height * 0.86))
-    let ratio = min(
-      1, min(limit.width / surface.width, (limit.height - headerHeight) / surface.height))
-    guard ratio.isFinite, ratio > 0 else { return .zero }
-    return CGSize(
-      width: surface.width * ratio,
-      height: surface.height * ratio + headerHeight)
+    return result(
+      logicalPoints: logical, requestedScale: 1, fitFraction: autoFitFraction,
+      visibleFrame: visibleFrame, chromeHeight: 0
+    ).contentSize
   }
 
   /// A decoded size change only needs a window resize when the picture aspect changes.
@@ -513,7 +783,7 @@ final class VideoSurfaceView: NSView {
   private let display = AVSampleBufferDisplayLayer()
   private var dragStart: CGPoint?
   var videoSize = CGSize.zero
-  var onGesture: ((WindowControlAction, CGPoint, CGPoint?) -> Void)?
+  var onGesture: ((WindowControlAction, CGPoint, CGPoint?, Int) -> Void)?
 
   override var acceptsFirstResponder: Bool { true }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -583,21 +853,21 @@ final class VideoSurfaceView: NSView {
     }
     dragStart = nil
     if hypot(end.x - start.x, end.y - start.y) < 0.012 {
-      onGesture?(.click, end, nil)
+      onGesture?(.click, end, nil, event.clickCount)
     } else {
-      onGesture?(.drag, start, end)
+      onGesture?(.drag, start, end, 1)
     }
   }
 
   override func scrollWheel(with event: NSEvent) {
     guard event.scrollingDeltaY != 0, let point = normalized(event) else { return }
-    onGesture?(event.scrollingDeltaY > 0 ? .scrollUp : .scrollDown, point, nil)
+    onGesture?(event.scrollingDeltaY > 0 ? .scrollUp : .scrollDown, point, nil, 1)
   }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
     if flags == .command && event.charactersIgnoringModifiers?.lowercased() == "f" {
-      onGesture?(.find, .zero, nil)
+      onGesture?(.find, .zero, nil, 1)
       return true
     }
     return super.performKeyEquivalent(with: event)

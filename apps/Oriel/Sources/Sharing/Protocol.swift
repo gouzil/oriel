@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 enum SharingError: LocalizedError {
@@ -27,6 +28,8 @@ enum MessageKind: UInt8 {
   case videoStart = 0x70
   case videoStop, videoStarted
   case controlStatus = 0x74
+  // Optional logical window geometry; older peers ignore this message.
+  case videoGeometry = 0x75
 }
 
 enum Purpose: String, Codable { case pair, resume }
@@ -141,11 +144,38 @@ struct ScopedVideoRequest: Codable, Equatable {
   var fec: Bool? = nil
 }
 
+/// Logical geometry of the captured source window in points, plus the source
+/// screen backing scale used to turn those points into capture pixels. A
+/// viewer cannot infer either from the frame pixels alone: the capture may be
+/// capped to its pixel budget and the two Macs may use different display scales.
+struct SourceVideoGeometry: Codable, Equatable {
+  let windowWidth: Double
+  let windowHeight: Double
+  let backingScale: Double
+
+  var logicalSize: CGSize {
+    CGSize(width: windowWidth, height: windowHeight)
+  }
+
+  var isValid: Bool {
+    windowWidth.isFinite && windowHeight.isFinite && backingScale.isFinite
+      && windowWidth > 0 && windowHeight > 0 && backingScale > 0
+  }
+}
+
+struct ScopedVideoGeometry: Codable, Equatable {
+  let id: String
+  let stream: UInt64
+  let geometry: SourceVideoGeometry
+}
+
 struct ScopedVideoStatus: Codable, Equatable {
   let id: String
   let stream: UInt64
   let ok: Bool
   let message: String
+  // Older sources omit this; viewers then fall back to frame pixels / display scale.
+  var geometry: SourceVideoGeometry? = nil
 }
 
 struct ScopedVideoStop: Codable, Equatable {
