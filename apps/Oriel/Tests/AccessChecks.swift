@@ -60,6 +60,28 @@ private final class FixtureControlWindows: WindowSource {
   }
 }
 
+// A source whose window cannot be matched in the accessibility tree. Focus and
+// input must report the real unavailability and never deliver an event.
+@MainActor
+private final class FixtureUnavailableControlWindows: WindowSource {
+  var permissions = Permissions(recording: true, accessibility: true)
+  private(set) var attempts = 0
+
+  func windows() async throws -> [WindowEntry] { [.init(id: "A", title: "Unmatched fixture")] }
+  func preview(_ id: String) async throws -> Data { Data("Synthetic \(id)".utf8) }
+  func capture(_ id: String) async throws -> SCWindow { throw SharingError.unavailable }
+  func prepareControl(_ id: String) async throws {}
+  func controlAvailability(_ id: String) async -> WindowControlAvailability {
+    .unavailable(SharingError.windowMismatch.localizedDescription)
+  }
+  func performControl(_ event: WindowControlEvent) async -> WindowControlResult {
+    attempts += 1
+    return WindowControlResult(
+      id: event.id, revision: event.revision, sequence: event.sequence,
+      outcome: .unavailable, message: SharingError.windowMismatch.localizedDescription)
+  }
+}
+
 /// Marks the start of an ordinary approval save, letting the test assert
 /// retirement precedes even a potentially slow write while the link survives.
 @MainActor
@@ -153,12 +175,28 @@ private enum AccessChecks {
       try await checkWindowControlLoopback()
       return
     }
+    if args.dropFirst() == ["--check-window-control-unavailable"] {
+      try await checkWindowControlUnavailable()
+      return
+    }
     if args.dropFirst() == ["--check-scoped-video-gate"] {
       checkScopedVideoSendGate()
       return
     }
     if args.dropFirst() == ["--check-hevc-picture"] {
       checkHEVCPictureClassification()
+      return
+    }
+    if args.dropFirst() == ["--check-capture-geometry"] {
+      checkCaptureGeometry()
+      return
+    }
+    if args.dropFirst() == ["--check-viewer-layout"] {
+      checkViewerVideoLayout()
+      return
+    }
+    if args.dropFirst() == ["--check-ax-window-match"] {
+      checkAXWindowMatch()
       return
     }
     let path = URL(fileURLWithPath: args[1])
@@ -389,6 +427,127 @@ private enum AccessChecks {
     print("PASS  HEVC parameter sets and ordinary IDR/P pictures classified correctly")
   }
 
+  private static func checkCaptureGeometry() {
+    func verify(_ points: CGSize, _ scale: CGFloat) -> (Int, Int) {
+      guard let pixels = CaptureGeometry.pixelSize(windowPoints: points, backingScale: scale)
+      else { preconditionFailure("Missing pixel size for \(points) @\(scale)") }
+      precondition(pixels.width % 2 == 0 && pixels.height % 2 == 0)
+      precondition(pixels.width >= 2 && pixels.height >= 2)
+      precondition(pixels.width <= Int(CaptureGeometry.maxPixels.width))
+      precondition(pixels.height <= Int(CaptureGeometry.maxPixels.height))
+      let source = Double(points.width / points.height)
+      let output = Double(pixels.width) / Double(pixels.height)
+      precondition(
+        abs(output - source) / source < 0.005,
+        "aspect drift for \(points): \(pixels)")
+      return pixels
+    }
+    // A maximized 2560x1344-point window on a 2x display used to become a
+    // 2560x1600 frame with a 256 px black bar; it must keep its own aspect.
+    let wide = verify(CGSize(width: 2560, height: 1344), 2)
+    precondition(wide == (2560, 1344), "2560x1344@2x must stay 2560x1344")
+    let full = verify(CGSize(width: 1280, height: 800), 2)
+    precondition(full == (2560, 1600))
+    let laptop = verify(CGSize(width: 1728, height: 1083), 2)
+    precondition(laptop.1 == 1600 && laptop.0 < 2560)
+    let hd = verify(CGSize(width: 640, height: 360), 2)
+    precondition(hd == (1280, 720))
+    let small = verify(CGSize(width: 100, height: 80), 2)
+    precondition(small.0 >= 320 && small.1 >= 200)
+    _ = verify(CGSize(width: 600, height: 1000), 2)
+    let scaled = verify(CGSize(width: 1440, height: 900), 1)
+    precondition(scaled == (1440, 900))
+    precondition(CaptureGeometry.pixelSize(windowPoints: .zero, backingScale: 2) == nil)
+    precondition(
+      CaptureGeometry.pixelSize(windowPoints: CGSize(width: -1, height: 10), backingScale: 2)
+        == nil)
+    precondition(
+      CaptureGeometry.pixelSize(windowPoints: CGSize(width: 100, height: 100), backingScale: 0)
+        == nil)
+    precondition(
+      CaptureGeometry.pixelSize(
+        windowPoints: CGSize(width: CGFloat.infinity, height: 100), backingScale: 2) == nil)
+    print("PASS  capture pixel size preserves window aspect inside the pixel budget")
+  }
+
+  private static func checkViewerVideoLayout() {
+    let visible = CGSize(width: 2560, height: 1409)
+    func surface(_ content: CGSize) -> CGSize {
+      CGSize(width: content.width, height: content.height - ViewerVideoLayout.headerHeight)
+    }
+    let first = ViewerVideoLayout.contentSize(
+      videoPixels: CGSize(width: 2560, height: 1344), backingScale: 2, visibleFrame: visible)
+    let firstSurface = surface(first)
+    precondition(abs(firstSurface.width / firstSurface.height - 2560.0 / 1344.0) < 0.001)
+    precondition(first.height <= max(280, visible.height * 0.86) + 0.01)
+    let huge = ViewerVideoLayout.contentSize(
+      videoPixels: CGSize(width: 5120, height: 2880), backingScale: 2, visibleFrame: visible)
+    let hugeSurface = surface(huge)
+    precondition(abs(hugeSurface.width / hugeSurface.height - 16.0 / 9.0) < 0.001)
+    precondition(huge.width <= max(360, visible.width * 0.86) + 0.01)
+    precondition(huge.height <= max(280, visible.height * 0.86) + 0.01)
+    let small = ViewerVideoLayout.contentSize(
+      videoPixels: CGSize(width: 640, height: 360), backingScale: 2, visibleFrame: visible)
+    precondition(small == CGSize(width: 320, height: 180 + ViewerVideoLayout.headerHeight))
+    precondition(
+      ViewerVideoLayout.contentSize(videoPixels: .zero, backingScale: 2, visibleFrame: visible)
+        == .zero)
+    precondition(
+      !ViewerVideoLayout.needsAspectUpdate(
+        current: CGSize(width: 2560, height: 1344), next: CGSize(width: 2560, height: 1345)))
+    precondition(
+      ViewerVideoLayout.needsAspectUpdate(
+        current: CGSize(width: 2560, height: 1600), next: CGSize(width: 2560, height: 1344)))
+    precondition(
+      ViewerVideoLayout.needsAspectUpdate(
+        current: .zero, next: CGSize(width: 2560, height: 1344)))
+    print("PASS  viewer content size keeps picture aspect with an unscaled header")
+  }
+
+  private static func checkAXWindowMatch() {
+    let frame = CGRect(x: 416, y: 194, width: 1728, height: 1083)
+    func candidate(_ id: CGWindowID?, _ title: String, _ frame: CGRect?) -> AXWindowCandidate {
+      AXWindowCandidate(windowID: id, title: title, frame: frame)
+    }
+    func match(
+      _ candidates: [AXWindowCandidate], title: String = "Audit", id: CGWindowID = 42,
+      frame: CGRect = frame
+    ) -> Int? {
+      AXWindowMatcher.bestMatch(
+        targetWindowID: id, targetTitle: title, targetFrame: frame, candidates: candidates)
+    }
+    // Window ID is the strongest identity even when title and frame disagree.
+    precondition(
+      match([
+        candidate(42, "Other", CGRect(x: 0, y: 0, width: 10, height: 10)),
+        candidate(7, "Audit", frame),
+      ]) == 0)
+    // Tolerant frame matching absorbs sub-point rounding and small window moves.
+    precondition(match([candidate(nil, "Audit", frame.insetBy(dx: 0.5, dy: 0.5))]) == 0)
+    // A candidate with a different known window ID is never bound by geometry.
+    precondition(match([candidate(7, "Audit", frame)]) == nil)
+    precondition(match([candidate(7, "Audit", frame), candidate(nil, "Audit", frame)]) == 1)
+    // Without an ID, a same-frame sibling with a different title is not bound.
+    precondition(match([candidate(nil, "Other", frame)]) == nil)
+    // Matching title and frame selects the right window among siblings.
+    precondition(match([candidate(nil, "Other", frame), candidate(nil, "Audit", frame)]) == 1)
+    // Ambiguous duplicates are rejected rather than guessed.
+    precondition(match([candidate(nil, "Audit", frame), candidate(nil, "Audit", frame)]) == nil)
+    // Title-only and first-window fallbacks are not allowed.
+    precondition(
+      match([candidate(nil, "Audit", CGRect(x: 0, y: 0, width: 1728, height: 1083))]) == nil)
+    precondition(match([candidate(nil, "Audit", nil), candidate(42, "Audit", nil)]) == 1)
+    precondition(match([candidate(nil, "Audit", nil)]) == nil)
+    precondition(match([]) == nil)
+    // Duplicate window IDs require a unique title and frame confirmation.
+    precondition(match([candidate(42, "Audit", frame), candidate(42, "Other", frame)]) == 0)
+    precondition(match([candidate(42, "Audit", frame), candidate(42, "Audit", frame)]) == nil)
+    precondition(
+      SharingError.windowMismatch.localizedDescription
+        != SharingError.invalidMessage.localizedDescription)
+    print("PASS  AX window matching requires a unique verifiable identity")
+  }
+
   private static func checkScopedVideoSendGate() {
     var sent = [String]()
     let old = VideoSendGate()
@@ -443,6 +602,16 @@ private enum AccessChecks {
       width: 1280, height: 720)
     let resultCopy = try decode.decode(WindowControlResult.self, from: codec.encode(result))
     precondition(resultCopy == result)
+    let focusPause = WindowControlResult(
+      id: "A", revision: 9, sequence: 0, outcome: .paused, message: "只读 · 接收窗口未聚焦")
+    precondition(focusPause.isFocusPause && !focusPause.isRealFailure)
+    precondition(focusPause.readOnlyDetail == "接收窗口未聚焦")
+    let unavailable = WindowControlResult(
+      id: "A", revision: 9, sequence: 0, outcome: .unavailable,
+      message: "只读 · 无法确认源窗口的辅助功能元素")
+    precondition(!unavailable.isFocusPause && unavailable.isRealFailure)
+    precondition(unavailable.readOnlyDetail == "无法确认源窗口的辅助功能元素")
+    precondition(!result.isFocusPause && !result.isRealFailure)
     print("PASS  control events preserve focus, coordinates, resize and outcomes")
   }
 
@@ -581,6 +750,114 @@ private enum AccessChecks {
     precondition(secondReplay.outcome == .denied)
     precondition(windows.events.count == 4)
     print("PASS  control loopback applies click and resize, pauses without focus and rejects replays")
+  }
+
+  // A granted window whose source cannot match its AX element must keep
+  // reporting the real reason (never a focus-derived "可操作"), and revoking
+  // control must stop delivery immediately.
+  @MainActor private static func checkWindowControlUnavailable() async throws {
+    let sourceStore = try DeviceStore(data: nil) { _ in }
+    let viewerStore = try DeviceStore(data: nil) { _ in }
+    let listener = try await LocalTransport(identity: sourceStore.saved.identity, address: "[::1]:0")
+    defer { listener.stop() }
+    let dialer = try await LocalTransport(identity: viewerStore.saved.identity, address: "[::1]:0")
+    defer { dialer.stop() }
+    let target = try DiscoveredMac(
+      name: "Synthetic unavailable source", certificate: sourceStore.saved.identity.certificate,
+      addresses: ["[::1]:\(listener.port)"])
+    async let accepted = listener.accept()
+    let viewer = try await dialer.connect(to: target)
+    defer { viewer.close() }
+    try viewer.send(
+      .hello, Hello(name: "Synthetic viewer", purpose: .resume,
+                    features: [.scopedWindowVideo, .windowControl]))
+    let source = try await accepted
+    defer { source.close() }
+    let (hello, _) = try await source.receive()
+    precondition(hello == MessageKind.hello.rawValue)
+    try sourceStore.update {
+      $0[source.peerPin] = PeerTrust(
+        name: "Synthetic viewer", approvedViewer: true, allowedWindows: ["A"])
+    }
+    let windows = FixtureUnavailableControlWindows()
+    let session = SourceSession(
+      channel: source, features: [.scopedWindowVideo, .windowControl, .controlRequests],
+      store: sourceStore, source: windows
+    ) { error in preconditionFailure("Unexpected unavailable-control failure: \(error)") }
+    defer { session.stop() }
+    try session.start()
+    for _ in 0..<2 {
+      let (raw, _) = try await viewer.receive()
+      precondition(raw == MessageKind.access.rawValue)
+    }
+    guard let initial = session.access else { preconditionFailure("Missing unavailable access") }
+    try session.receive(.controlRequest, request: .init(id: "A", revision: initial.revision))
+    let (requestRaw, _) = try await viewer.receive()
+    precondition(requestRaw == MessageKind.access.rawValue)
+    session.allowControl("A", allow: true)
+    let (grantRaw, _) = try await viewer.receive()
+    precondition(grantRaw == MessageKind.access.rawValue)
+    guard let access = session.access, access.windows.first?.control == true else {
+      preconditionFailure("Missing granted control access")
+    }
+    session.activateControlForTesting(
+      ScopedVideoRequest(id: "A", revision: access.revision, stream: 1))
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+    var sequence: UInt64 = 0
+    func send(_ action: WindowControlAction) async throws -> WindowControlResult {
+      sequence += 1
+      let event = WindowControlEvent(
+        id: "A", revision: access.revision, sequence: sequence, action: action, focused: true,
+        x: action == .click ? 0.5 : nil, y: action == .click ? 0.5 : nil)
+      try await session.receiveControl(
+        action == .resize ? .resize : .input, body: encoder.encode(event))
+      let (raw, body) = try await viewer.receive()
+      precondition(raw == MessageKind.operationResult.rawValue)
+      return try decoder.decode(WindowControlResult.self, from: body)
+    }
+    let focus = try await send(.focus)
+    precondition(focus.outcome == .unavailable)
+    precondition(focus.message == SharingError.windowMismatch.localizedDescription)
+    let click = try await send(.click)
+    precondition(click.outcome == .unavailable)
+    precondition(windows.attempts == 1)
+    session.allowControl("A", allow: false)
+    let (revokeRaw, _) = try await viewer.receive()
+    precondition(revokeRaw == MessageKind.access.rawValue)
+    let revoked = try await send(.click)
+    precondition(revoked.outcome == .denied)
+    precondition(windows.attempts == 1)
+
+    // A peer that did not negotiate window control cannot create a pending request.
+    async let accepted2 = listener.accept()
+    let viewer2 = try await dialer.connect(to: target)
+    defer { viewer2.close() }
+    try viewer2.send(
+      .hello, Hello(name: "Synthetic legacy viewer", purpose: .resume,
+                    features: [.scopedWindowVideo, .controlRequests]))
+    let source2 = try await accepted2
+    defer { source2.close() }
+    let (hello2, _) = try await source2.receive()
+    precondition(hello2 == MessageKind.hello.rawValue)
+    try sourceStore.update {
+      $0[source2.peerPin] = PeerTrust(
+        name: "Synthetic legacy viewer", approvedViewer: true, allowedWindows: ["A"])
+    }
+    let legacy = SourceSession(
+      channel: source2, features: [.scopedWindowVideo, .controlRequests],
+      store: sourceStore, source: windows
+    ) { error in preconditionFailure("Unexpected legacy-control failure: \(error)") }
+    defer { legacy.stop() }
+    try legacy.start()
+    for _ in 0..<2 {
+      let (raw, _) = try await viewer2.receive()
+      precondition(raw == MessageKind.access.rawValue)
+    }
+    guard let legacyAccess = legacy.access else { preconditionFailure("Missing legacy access") }
+    try legacy.receive(.controlRequest, request: .init(id: "A", revision: legacyAccess.revision))
+    precondition(legacy.access?.windows.first?.controlRequested == false)
+    print("PASS  unavailable control keeps its real reason, revokes delivery and ignores legacy requests")
   }
 
   private static func checkScopedVideoCompatibility() {

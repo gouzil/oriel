@@ -1,7 +1,7 @@
 import Foundation
 
 enum SharingError: LocalizedError {
-  case unreachable, invalidMessage, unavailable, encoderUnavailable
+  case unreachable, invalidMessage, unavailable, encoderUnavailable, windowMismatch
 
   var errorDescription: String? {
     switch self {
@@ -9,6 +9,7 @@ enum SharingError: LocalizedError {
     case .invalidMessage: return "对端消息与当前授权状态不符"
     case .unavailable: return "无法读取这个窗口"
     case .encoderUnavailable: return "无法创建 HEVC 编码器，已达到并发上限"
+    case .windowMismatch: return "无法确认源窗口的辅助功能元素"
     }
   }
 }

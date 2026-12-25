@@ -1,6 +1,67 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import ScreenCaptureKit
+
+struct AXWindowCandidate: Equatable {
+  let windowID: CGWindowID?
+  let title: String
+  let frame: CGRect?
+}
+
+enum AXWindowMatcher {
+  private static let tolerance: CGFloat = 2.0
+
+  /// Selects one AX window without PID-only, title-only or first-window fallbacks.
+  static func bestMatch(
+    targetWindowID: CGWindowID, targetTitle: String, targetFrame: CGRect,
+    candidates: [AXWindowCandidate]
+  ) -> Int? {
+    let idMatches = candidates.indices.filter { candidates[$0].windowID == targetWindowID }
+    if !idMatches.isEmpty {
+      if idMatches.count == 1 { return idMatches[0] }
+      // Duplicate window IDs are only disambiguated by a unique exact title and frame.
+      let refined = idMatches.filter {
+        titleMatches(candidates[$0].title, targetTitle)
+          && frameMatches(candidates[$0].frame, targetFrame)
+      }
+      return refined.count == 1 ? refined[0] : nil
+    }
+    // A candidate with a different known window ID is a different window; only
+    // candidates whose ID could not be read may fall back to geometry, and then
+    // the title must agree too so a sibling window cannot be bound by position.
+    let frameMatched = candidates.indices.filter {
+      candidates[$0].windowID == nil
+        && titleMatches(candidates[$0].title, targetTitle)
+        && frameMatches(candidates[$0].frame, targetFrame)
+    }
+    return frameMatched.count == 1 ? frameMatched[0] : nil
+  }
+
+  private static func titleMatches(_ lhs: String, _ rhs: String) -> Bool {
+    lhs.trimmingCharacters(in: .whitespacesAndNewlines)
+      == rhs.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private static func frameMatches(_ candidate: CGRect?, _ target: CGRect) -> Bool {
+    guard let candidate else { return false }
+    return abs(candidate.minX - target.minX) <= tolerance
+      && abs(candidate.minY - target.minY) <= tolerance
+      && abs(candidate.width - target.width) <= tolerance
+      && abs(candidate.height - target.height) <= tolerance
+  }
+}
+
+private typealias AXWindowIDFunction = @convention(c) (
+  AXUIElement, UnsafeMutablePointer<CGWindowID>
+) -> AXError
+
+// Resolved lazily on first control resolution; unavailable on systems without the symbol.
+private let axWindowIDFunction: AXWindowIDFunction? = {
+  guard let handle = UnsafeMutableRawPointer(bitPattern: -2),
+    let symbol = dlsym(handle, "_AXUIElementGetWindow") else { return nil }
+  return unsafeBitCast(symbol, to: AXWindowIDFunction.self)
+}()
 
 @MainActor
 protocol WindowSource {
@@ -192,17 +253,26 @@ final class MacWindows: WindowSource {
       let app = NSRunningApplication(processIdentifier: owner.processID),
       let launched = app.launchDate else { throw SharingError.unavailable }
     let axApplication = AXUIElementCreateApplication(owner.processID)
+    // Bound each synchronous AX query so a busy application cannot stall control checks.
+    _ = AXUIElementSetMessagingTimeout(axApplication, 1.5)
     let windows = attribute(axApplication, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    guard !windows.isEmpty else { throw SharingError.windowMismatch }
     let title = window.title ?? ""
-    let matches = windows.filter {
-      (attribute($0, kAXTitleAttribute) as? String ?? "") == title && bounds($0) == window.frame
+    let frame = liveFrame(window.windowID) ?? window.frame
+    let candidates = windows.map { element in
+      AXWindowCandidate(
+        windowID: axWindowID(element),
+        title: attribute(element, kAXTitleAttribute) as? String ?? "",
+        frame: bounds(element))
     }
-    guard matches.count == 1 else {
-      throw SharingError.invalidMessage
-    }
+    guard
+      let index = AXWindowMatcher.bestMatch(
+        targetWindowID: window.windowID, targetTitle: title, targetFrame: frame,
+        candidates: candidates)
+    else { throw SharingError.windowMismatch }
     let target = ControlTarget(
       window: window, application: app, pid: owner.processID, launched: launched,
-      axApplication: axApplication, witness: matches[0])
+      axApplication: axApplication, witness: windows[index])
     controls[id] = target
     return target
   }
@@ -217,6 +287,10 @@ final class MacWindows: WindowSource {
     let windows = attribute(target.axApplication, kAXWindowsAttribute) as? [AXUIElement] ?? []
     guard windows.contains(where: { CFEqual($0, target.witness) }) else {
       return .paused("源窗口已关闭")
+    }
+    // Re-verify the cached AX element still identifies the captured window.
+    if let currentID = axWindowID(target.witness), currentID != target.window.windowID {
+      return .paused("原窗口身份已变化")
     }
     let hidden =
       target.application.isHidden
@@ -344,6 +418,20 @@ final class MacWindows: WindowSource {
     (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first {
       ($0[kCGWindowNumber as String] as? CGWindowID) == id
     }
+  }
+
+  private func liveFrame(_ id: CGWindowID) -> CGRect? {
+    guard let row = windowRow(id),
+      let dictionary = row[kCGWindowBounds as String] as? NSDictionary,
+      let frame = CGRect(dictionaryRepresentation: dictionary) else { return nil }
+    return frame
+  }
+
+  private func axWindowID(_ element: AXUIElement) -> CGWindowID? {
+    guard let function = axWindowIDFunction else { return nil }
+    var windowID: CGWindowID = 0
+    guard function(element, &windowID) == .success else { return nil }
+    return windowID
   }
 
   private func parseWindowIdentity(_ id: String) -> (pid: pid_t, windowID: CGWindowID)? {

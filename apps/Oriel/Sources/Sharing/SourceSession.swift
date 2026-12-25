@@ -201,14 +201,15 @@ final class SourceSession: ObservableObject {
     do {
       try refreshAccess()
       if allow {
-        guard source.permissions.accessibility, requested.contains(id) else { return }
+        guard source.permissions.accessibility, features.contains(.windowControl),
+          requested.contains(id) else { return }
         controlled.insert(id)
         for video in videos.values where video.request.id == id {
           video.controlGate.reset()
           video.lastReportedControl = nil
         }
         syncVideoSummary()
-        Task { try? await source.prepareControl(id) }
+        prepareWindowControl(id)
       } else {
         controlled.remove(id)
         for video in videos.values where video.request.id == id {
@@ -267,7 +268,7 @@ final class SourceSession: ObservableObject {
       pendingPreview = request
       if capture == nil { capture = Task { await servePreviews() } }
     case .controlRequest:
-      guard features.contains(.controlRequests), let permitted, !permitted.control else { return }
+      guard features.contains(.windowControl), let permitted, !permitted.control else { return }
       requested.insert(request.id)
       try refreshAccess()
     case .input, .resize:
@@ -294,15 +295,15 @@ final class SourceSession: ObservableObject {
         outcome: .denied, message: "窗口未在共享"))
       return
     }
-    if let rejection = video.controlGate.accept(event) {
-      try sendControlResult(rejection)
-      return
-    }
     guard access?.revision == event.revision,
       let shared = access?.windows.first(where: { $0.id == event.id }), shared.control else {
       try sendControlResult(WindowControlResult(
         id: event.id, revision: event.revision, sequence: event.sequence,
         outcome: .denied, message: "窗口控制未授权或授权版本已变化"))
+      return
+    }
+    if let rejection = video.controlGate.accept(event) {
+      try sendControlResult(rejection)
       return
     }
     guard source.permissions.accessibility else {
@@ -312,10 +313,27 @@ final class SourceSession: ObservableObject {
       return
     }
     if event.action == .focus {
-      let result = WindowControlResult(
-        id: event.id, revision: event.revision, sequence: event.sequence,
-        outcome: event.focused ? .applied : .paused,
-        message: event.focused ? "可操作" : "只读 · 接收窗口未聚焦")
+      let availability = await source.controlAvailability(event.id)
+      guard active, access?.revision == event.revision,
+        access?.windows.first(where: { $0.id == event.id })?.control == true,
+        videos[video.request.stream] === video
+      else { return }
+      let result: WindowControlResult
+      switch availability {
+      case .available:
+        result = WindowControlResult(
+          id: event.id, revision: event.revision, sequence: event.sequence,
+          outcome: event.focused ? .applied : .paused,
+          message: event.focused ? "可操作" : "只读 · 接收窗口未聚焦")
+      case .paused(let message):
+        result = WindowControlResult(
+          id: event.id, revision: event.revision, sequence: event.sequence,
+          outcome: .paused, message: message)
+      case .unavailable(let message):
+        result = WindowControlResult(
+          id: event.id, revision: event.revision, sequence: event.sequence,
+          outcome: .unavailable, message: message)
+      }
       try sendControlResult(result)
       return
     }
@@ -453,7 +471,7 @@ final class SourceSession: ObservableObject {
       gate.open()
       observeActivation()
       if controlled.contains(request.id) {
-        Task { try? await source.prepareControl(request.id) }
+        prepareWindowControl(request.id)
       }
     } catch {
       guard !Task.isCancelled, isCurrent(request) else { return }
@@ -525,6 +543,30 @@ final class SourceSession: ObservableObject {
       video.streamer?.updateQuality(
         videoQuota.effectiveQuality(requested: videoQuality, active: active))
     }
+  }
+
+  private func prepareWindowControl(_ id: String) {
+    Task { [weak self] in
+      guard let self else { return }
+      do {
+        try await self.source.prepareControl(id)
+      } catch {
+        guard self.active, self.controlled.contains(id) else { return }
+        self.reportControlFailure(id, error)
+      }
+    }
+  }
+
+  private func reportControlFailure(_ id: String, _ error: Error) {
+    let result = WindowControlResult(
+      id: id, revision: access?.revision ?? 0, sequence: 0,
+      outcome: .unavailable, message: error.localizedDescription)
+    let targets = videos.values.filter { $0.request.id == id }
+    let alreadyReported = !targets.isEmpty && targets.allSatisfy { $0.lastReportedControl == result }
+    for video in targets { video.lastReportedControl = result }
+    syncVideoSummary()
+    guard !alreadyReported else { return }
+    try? channel.send(.controlStatus, result)
   }
 
   private func sendControlResult(_ result: WindowControlResult) throws {
