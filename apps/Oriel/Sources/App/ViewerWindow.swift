@@ -266,15 +266,12 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     // Manual zoom and read-only or unfocused drags scale the picture instead,
     // so keep its aspect and avoid black bars. The axis moved most drives the
     // scale, so dragging a side edge works as well as a corner. The minimum
-    // frame matches the minimum layout so releasing the drag does not jump.
+    // frame matches the minimum layout so releasing the drag does not jump;
+    // extreme aspect ratios stay at the screen fit and letterbox the picture.
     guard let logical = pictureLogicalSize else { return frameSize }
-    let minimum = ViewerVideoLayout.minimumFrameSize(
-      logicalPoints: logical, chromeHeight: titlebarHeight)
-    let size = ViewerVideoLayout.aspectLockedFrame(
-      proposed: frameSize, current: window.frame.size,
-      aspect: logical.width / logical.height,
-      minWidth: minimum.width, minHeight: minimum.height,
-      chromeHeight: titlebarHeight)
+    let size = ViewerVideoLayout.dragFrame(
+      proposed: frameSize, current: window.frame.size, logicalPoints: logical,
+      visibleFrame: visibleFrame.size, chromeHeight: titlebarHeight)
     return NSSize(width: size.width, height: size.height)
   }
 
@@ -761,17 +758,103 @@ nonisolated enum ViewerVideoLayout {
   }
 
   /// Smallest frame size for a manual/read-only drag of a picture with the
-  /// given logical size. The picture keeps its aspect ratio and stays at least
-  /// `minimumSurfaceSize`; the frame includes the header and title bar.
-  static func minimumFrameSize(logicalPoints: CGSize, chromeHeight: CGFloat) -> CGSize {
+  /// given logical size, clamped so the frame fits the visible area. The
+  /// picture keeps its aspect ratio and stays at least `minimumSurfaceSize`
+  /// unless the visible area forces a letterboxed fit.
+  static func minimumFrameSize(
+    logicalPoints: CGSize, visibleFrame: CGSize, chromeHeight: CGFloat
+  ) -> CGSize {
+    guard logicalPoints.width.isFinite, logicalPoints.height.isFinite,
+      logicalPoints.width > 0, logicalPoints.height > 0
+    else { return .zero }
+    let result = result(
+      logicalPoints: logicalPoints, requestedScale: minimumScale(for: logicalPoints),
+      fitFraction: manualFitFraction, visibleFrame: visibleFrame, chromeHeight: chromeHeight)
+    guard result.contentSize.width > 0, result.contentSize.height > 0 else { return .zero }
+    return CGSize(width: result.contentSize.width, height: result.contentSize.height + chromeHeight)
+  }
+
+  /// Largest frame size a manual/read-only drag may reach inside the visible area.
+  static func maximumFrameSize(
+    logicalPoints: CGSize, visibleFrame: CGSize, chromeHeight: CGFloat
+  ) -> CGSize {
     guard logicalPoints.width.isFinite, logicalPoints.height.isFinite,
       logicalPoints.width > 0, logicalPoints.height > 0,
-      chromeHeight.isFinite, chromeHeight >= 0
+      let limits = surfaceLimits(
+        fitFraction: manualFitFraction, visibleFrame: visibleFrame, chromeHeight: chromeHeight)
     else { return .zero }
-    let scale = minimumScale(for: logicalPoints)
-    return CGSize(
-      width: logicalPoints.width * scale,
-      height: logicalPoints.height * scale + chromeHeight + headerHeight)
+    let fit = min(
+      limits.width / logicalPoints.width, limits.height / logicalPoints.height)
+    guard fit.isFinite, fit > 0 else { return .zero }
+    let result = result(
+      logicalPoints: logicalPoints, requestedScale: fit,
+      fitFraction: manualFitFraction, visibleFrame: visibleFrame, chromeHeight: chromeHeight)
+    guard result.contentSize.width > 0, result.contentSize.height > 0 else { return .zero }
+    return CGSize(width: result.contentSize.width, height: result.contentSize.height + chromeHeight)
+  }
+
+  /// Frame size for a manual/read-only drag. Normal aspect ratios stay
+  /// aspect-locked between the minimum layout and the visible-area fit. Extreme
+  /// aspect ratios cannot keep the header minimum width and fit the screen
+  /// without letterboxing, so they stay at the single fit size.
+  static func dragFrame(
+    proposed: CGSize, current: CGSize, logicalPoints: CGSize,
+    visibleFrame: CGSize, chromeHeight: CGFloat
+  ) -> CGSize {
+    guard logicalPoints.width.isFinite, logicalPoints.height.isFinite,
+      logicalPoints.width > 0, logicalPoints.height > 0,
+      proposed.width.isFinite, proposed.height.isFinite,
+      current.width.isFinite, current.height.isFinite,
+      visibleFrame.width.isFinite, visibleFrame.height.isFinite,
+      chromeHeight.isFinite, chromeHeight >= 0
+    else { return proposed }
+    let minimum = minimumFrameSize(
+      logicalPoints: logicalPoints, visibleFrame: visibleFrame, chromeHeight: chromeHeight)
+    let maximum = maximumFrameSize(
+      logicalPoints: logicalPoints, visibleFrame: visibleFrame, chromeHeight: chromeHeight)
+    guard minimum.width > 0, minimum.height > 0, maximum.width > 0, maximum.height > 0 else {
+      return proposed
+    }
+    if abs(minimum.width - maximum.width) < 0.01,
+      abs(minimum.height - maximum.height) < 0.01
+    {
+      return minimum
+    }
+    let aspect = logicalPoints.width / logicalPoints.height
+    let locked = aspectLockedFrame(
+      proposed: proposed, current: current, aspect: aspect,
+      minWidth: minimum.width, minHeight: minimum.height, chromeHeight: chromeHeight)
+    let maxSurface = CGSize(
+      width: maximum.width, height: maximum.height - chromeHeight - headerHeight)
+    let lockedSurface = CGSize(
+      width: locked.width, height: locked.height - chromeHeight - headerHeight)
+    guard maxSurface.width > 0, maxSurface.height > 0,
+      lockedSurface.width > 0, lockedSurface.height > 0
+    else { return locked }
+    if lockedSurface.width > maxSurface.width || lockedSurface.height > maxSurface.height {
+      let factor = min(
+        maxSurface.width / lockedSurface.width, maxSurface.height / lockedSurface.height)
+      return CGSize(
+        width: lockedSurface.width * factor,
+        height: lockedSurface.height * factor + chromeHeight + headerHeight)
+    }
+    return locked
+  }
+
+  private static func surfaceLimits(
+    fitFraction: CGFloat, visibleFrame: CGSize, chromeHeight: CGFloat
+  ) -> CGSize? {
+    guard fitFraction.isFinite, fitFraction > 0,
+      visibleFrame.width.isFinite, visibleFrame.height.isFinite,
+      chromeHeight.isFinite, chromeHeight >= 0
+    else { return nil }
+    let limit = CGSize(
+      width: max(360, visibleFrame.width * fitFraction),
+      height: max(280, visibleFrame.height * fitFraction))
+    let maxSurfaceWidth = limit.width
+    let maxSurfaceHeight = limit.height - chromeHeight - headerHeight
+    guard maxSurfaceWidth > 0, maxSurfaceHeight > 0 else { return nil }
+    return CGSize(width: maxSurfaceWidth, height: maxSurfaceHeight)
   }
 
   static func result(
@@ -783,33 +866,26 @@ nonisolated enum ViewerVideoLayout {
       requestedScale.isFinite, requestedScale > 0,
       fitFraction.isFinite, fitFraction > 0,
       visibleFrame.width.isFinite, visibleFrame.height.isFinite,
-      chromeHeight.isFinite, chromeHeight >= 0
+      chromeHeight.isFinite, chromeHeight >= 0,
+      let limits = surfaceLimits(
+        fitFraction: fitFraction, visibleFrame: visibleFrame, chromeHeight: chromeHeight)
     else { return Result(contentSize: .zero, effectiveScale: 0) }
+    let fit = min(limits.width / logicalPoints.width, limits.height / logicalPoints.height)
+    guard fit.isFinite, fit > 0 else {
+      return Result(contentSize: .zero, effectiveScale: 0)
+    }
+    let floor = minimumScale(for: logicalPoints)
+    // Never shrink below the shared minimum, but never exceed the visible
+    // area either: extreme aspect ratios clamp to the screen fit and letterbox
+    // the picture inside the minimum surface instead of growing past the screen.
+    let scale = min(max(requestedScale, floor), fit)
+    let picture = CGSize(
+      width: logicalPoints.width * scale, height: logicalPoints.height * scale)
     let surface = CGSize(
-      width: logicalPoints.width * requestedScale,
-      height: logicalPoints.height * requestedScale)
-    guard surface.width > 0, surface.height > 0 else {
-      return Result(contentSize: .zero, effectiveScale: 0)
-    }
-    let limit = CGSize(
-      width: max(360, visibleFrame.width * fitFraction),
-      height: max(280, visibleFrame.height * fitFraction))
-    let maxSurfaceWidth = limit.width
-    let maxSurfaceHeight = limit.height - chromeHeight - headerHeight
-    guard maxSurfaceWidth > 0, maxSurfaceHeight > 0 else {
-      return Result(contentSize: .zero, effectiveScale: 0)
-    }
-    let ratio = min(1, min(maxSurfaceWidth / surface.width, maxSurfaceHeight / surface.height))
-    guard ratio.isFinite, ratio > 0 else {
-      return Result(contentSize: .zero, effectiveScale: 0)
-    }
-    // Never shrink below the shared minimum so a released drag and the layout
-    // it re-applies produce the same window size.
-    let scale = max(requestedScale * ratio, minimumScale(for: logicalPoints))
+      width: min(limits.width, max(minimumSurfaceSize.width, picture.width)),
+      height: min(limits.height, max(minimumSurfaceSize.height, picture.height)))
     return Result(
-      contentSize: CGSize(
-        width: logicalPoints.width * scale,
-        height: logicalPoints.height * scale + headerHeight),
+      contentSize: CGSize(width: surface.width, height: surface.height + headerHeight),
       effectiveScale: scale)
   }
 

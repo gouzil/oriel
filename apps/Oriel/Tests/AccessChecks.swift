@@ -565,13 +565,14 @@ private enum AccessChecks {
     precondition(abs(widthDominates.height - (300 / 1.5 + 28 + 44)) < 0.01)
     // The minimum drag frame and the layout floor agree, so releasing a small
     // drag does not bounce back up, and the width stays at the header minimum.
+    let roomy = CGSize(width: 5000, height: 5000)
     for logicalSize in [
       CGSize(width: 1200, height: 700), CGSize(width: 2560, height: 1440),
       CGSize(width: 400, height: 900), CGSize(width: 200, height: 150),
     ] {
       let chrome: CGFloat = 28
       let minimum = ViewerVideoLayout.minimumFrameSize(
-        logicalPoints: logicalSize, chromeHeight: chrome)
+        logicalPoints: logicalSize, visibleFrame: roomy, chromeHeight: chrome)
       precondition(minimum.width >= ViewerVideoLayout.minimumSurfaceSize.width - 0.001)
       let minSurface = CGSize(
         width: minimum.width,
@@ -583,16 +584,57 @@ private enum AccessChecks {
       let released = ViewerVideoLayout.result(
         logicalPoints: logicalSize, requestedScale: scale,
         fitFraction: ViewerVideoLayout.manualFitFraction,
-        visibleFrame: CGSize(width: 5000, height: 5000), chromeHeight: chrome)
+        visibleFrame: roomy, chromeHeight: chrome)
       precondition(abs(released.contentSize.width - minimum.width) < 0.01)
       precondition(abs(released.contentSize.height - (minimum.height - chrome)) < 0.01)
       precondition(abs(released.effectiveScale - scale) < 0.001)
       let below = ViewerVideoLayout.result(
         logicalPoints: logicalSize, requestedScale: 0.05,
         fitFraction: ViewerVideoLayout.manualFitFraction,
-        visibleFrame: CGSize(width: 5000, height: 5000), chromeHeight: chrome)
+        visibleFrame: roomy, chromeHeight: chrome)
       precondition(below.contentSize.width >= ViewerVideoLayout.minimumSurfaceSize.width - 0.001)
       precondition(abs(below.effectiveScale - scale) < 0.001)
+    }
+    // Extreme aspect ratios clamp to the visible area and letterbox the picture
+    // inside the minimum surface instead of growing past the screen.
+    for (logicalSize, visibleSize) in [
+      (CGSize(width: 400, height: 1300), CGSize(width: 1440, height: 850)),
+      (CGSize(width: 300, height: 1200), CGSize(width: 1280, height: 775)),
+      (CGSize(width: 250, height: 1400), CGSize(width: 2560, height: 1409)),
+      (CGSize(width: 2000, height: 150), CGSize(width: 1440, height: 850)),
+      (CGSize(width: 1600, height: 130), CGSize(width: 1440, height: 850)),
+    ] {
+      let chrome: CGFloat = 32
+      let layout = ViewerVideoLayout.result(
+        logicalPoints: logicalSize, requestedScale: 1,
+        fitFraction: ViewerVideoLayout.manualFitFraction,
+        visibleFrame: visibleSize, chromeHeight: chrome)
+      precondition(layout.contentSize.width <= visibleSize.width + 0.01)
+      precondition(layout.contentSize.height + chrome <= visibleSize.height + 0.01)
+      precondition(
+        layout.contentSize.width >= ViewerVideoLayout.minimumSurfaceSize.width - 0.01)
+      precondition(
+        layout.contentSize.height - ViewerVideoLayout.headerHeight
+          >= ViewerVideoLayout.minimumSurfaceSize.height - 0.01)
+      let minimum = ViewerVideoLayout.minimumFrameSize(
+        logicalPoints: logicalSize, visibleFrame: visibleSize, chromeHeight: chrome)
+      let maximum = ViewerVideoLayout.maximumFrameSize(
+        logicalPoints: logicalSize, visibleFrame: visibleSize, chromeHeight: chrome)
+      precondition(abs(minimum.width - maximum.width) < 0.01)
+      precondition(abs(minimum.height - maximum.height) < 0.01)
+      precondition(minimum.width <= visibleSize.width + 0.01)
+      precondition(minimum.height <= visibleSize.height + 0.01)
+      let dragged = ViewerVideoLayout.dragFrame(
+        proposed: CGSize(width: 1, height: 1), current: CGSize(width: 500, height: 500),
+        logicalPoints: logicalSize, visibleFrame: visibleSize, chromeHeight: chrome)
+      precondition(abs(dragged.width - minimum.width) < 0.01)
+      precondition(abs(dragged.height - minimum.height) < 0.01)
+      let released = ViewerVideoLayout.result(
+        logicalPoints: logicalSize, requestedScale: layout.effectiveScale,
+        fitFraction: ViewerVideoLayout.manualFitFraction,
+        visibleFrame: visibleSize, chromeHeight: chrome)
+      precondition(abs(released.contentSize.width - layout.contentSize.width) < 0.01)
+      precondition(abs(released.contentSize.height - layout.contentSize.height) < 0.01)
     }
     // One predicate decides both the drag shape and the release behavior.
     precondition(
@@ -656,6 +698,38 @@ private enum AccessChecks {
       precondition(
         afterContent.height - ViewerVideoLayout.headerHeight
           >= ViewerVideoLayout.minimumSurfaceSize.height - 1.01)
+    }
+    // Extreme aspect ratios stay inside the visible area, keep the header
+    // width, and keep the same size when dragged smaller or larger.
+    for (logicalSize, visibleSize) in [
+      (CGSize(width: 400, height: 1300), CGSize(width: 1440, height: 850)),
+      (CGSize(width: 300, height: 1200), CGSize(width: 1280, height: 775)),
+      (CGSize(width: 250, height: 1400), CGSize(width: 2560, height: 1409)),
+      (CGSize(width: 2000, height: 150), CGSize(width: 1440, height: 850)),
+      (CGSize(width: 1600, height: 130), CGSize(width: 1440, height: 850)),
+    ] {
+      let extremeVisible = NSRect(x: 0, y: 0, width: visibleSize.width, height: visibleSize.height)
+      let window = ViewerWindow(peer: "Fixture", windowTitle: "Window", pin: "pin", selectedAt: 0)
+      window.prepareForTesting(
+        logical: logicalSize, zoom: .automatic, authorized: false, focused: false,
+        visibleFrame: extremeVisible)
+      precondition(window.window.frame.width <= extremeVisible.width + 1.01)
+      precondition(window.window.frame.height <= extremeVisible.height + 1.01)
+      for proposed in [NSSize(width: 1, height: 1), NSSize(width: 3000, height: 3000)] {
+        let allowed = window.windowWillResize(window.window, to: proposed)
+        precondition(allowed.width <= extremeVisible.width + 1.01)
+        precondition(allowed.height <= extremeVisible.height + 1.01)
+        precondition(allowed.width >= ViewerVideoLayout.minimumSurfaceSize.width - 1.01)
+        precondition(
+          allowed.height - chrome(window) - ViewerVideoLayout.headerHeight
+            >= ViewerVideoLayout.minimumSurfaceSize.height - 1.01)
+        endLiveResize(window, frameSize: allowed)
+        let after = window.window.frame.size
+        precondition(abs(after.width - allowed.width) < 1.01)
+        precondition(abs(after.height - allowed.height) < 1.01)
+        precondition(after.width <= extremeVisible.width + 1.01)
+        precondition(after.height <= extremeVisible.height + 1.01)
+      }
     }
     // A rejected or revoked resize restores the pre-drag layout, including the
     // first-picture 86% fit, instead of jumping to 100% of the visible frame.
