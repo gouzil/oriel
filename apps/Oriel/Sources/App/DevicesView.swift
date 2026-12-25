@@ -114,7 +114,7 @@ struct DevicesView: View {
         }
         if let problem = model.videoProblem {
           Text(problem).foregroundStyle(.red)
-        } else if let control = model.controlStatus, control.outcome != .applied {
+        } else if let control = model.controlStatus, control.isRealFailure {
           Text(control.message).font(.caption).foregroundStyle(.secondary)
         } else if let stats = model.videoStats {
           Text(stats.summary).font(.caption).foregroundStyle(.secondary)
@@ -129,14 +129,20 @@ struct DevicesView: View {
       }
     }
     ForEach(access.viewableWindows) { item in
+      let authorized = item.control && model.features.contains(.windowControl)
       VStack(alignment: .leading, spacing: 8) {
         Text(item.window.title)
         HStack {
-          Text(item.control ? "已授权控制" : "只读").foregroundStyle(.secondary)
+          Text(authorized ? "已授权控制" : "只读").foregroundStyle(.secondary)
           Spacer()
           if model.features.contains(.scopedWindowVideo) {
             if model.isWatching(window: item.id) {
+              if authorized {
+                Button("返回控制窗口") { model.focusWindow(window: item.id) }
+              }
               Button("停止观看") { model.stopWatching(window: item.id) }
+            } else if authorized {
+              Button("打开并控制") { model.watch(window: item.id) }
             } else {
               Button("观看") { model.watch(window: item.id) }
             }
@@ -144,11 +150,18 @@ struct DevicesView: View {
           if model.features.contains(.jpegPreview) {
             Button("查看预览") { model.request(.previewRequest, window: item.id) }
           }
-          if !item.control && model.features.contains(.controlRequests) {
+          if !item.control && model.features.contains(.windowControl)
+            && model.features.contains(.controlRequests)
+          {
             Button(item.controlRequested ? "已请求控制" : "请求控制") {
               model.request(.controlRequest, window: item.id)
             }.disabled(item.controlRequested)
           }
+        }
+        if authorized, model.isWatching(window: item.id) {
+          Text("在接收窗口中点击、拖动或滚动即可控制")
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         if model.preview?.request.id == item.id, let data = model.preview?.image,
           let image = NSImage(data: data)
@@ -200,8 +213,21 @@ private struct SourceView: View {
             .toggleStyle(.switch)
             .accessibilityLabel("允许查看 \(window.title)")
             if let shared {
+              let canControl = model.features.contains(.windowControl)
+              let authorized = canControl && shared.control
               HStack {
-                Text(shared.control ? "已授权控制" : "只读").foregroundStyle(.secondary)
+                if authorized {
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text("已授权控制").foregroundStyle(.secondary)
+                    Text("对方可在接收窗口中操作此窗口")
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
+                  }
+                } else if shared.controlRequested && !shared.control {
+                  Text("对方请求控制").foregroundStyle(.secondary)
+                } else {
+                  Text("只读").foregroundStyle(.secondary)
+                }
                 Spacer()
                 if shared.control {
                   Button("撤回控制") { host.allowControl(window.id, allow: false) }
@@ -213,8 +239,10 @@ private struct SourceView: View {
                       openPrivacy("Accessibility")
                     }
                   }
-                  Button("允许控制") { host.allowControl(window.id, allow: true) }
-                    .disabled(!access.permissions.accessibility)
+                  if canControl {
+                    Button("允许控制") { host.allowControl(window.id, allow: true) }
+                      .disabled(!access.permissions.accessibility)
+                  }
                   Button("拒绝控制") { host.allowControl(window.id, allow: false) }
                 }
               }

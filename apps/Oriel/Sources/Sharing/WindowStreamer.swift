@@ -117,8 +117,12 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   private var stopped = false
   private var profile: (fps: Int, bitrate: Int)
   private var captureSize: CGSize
-  // SCStream, the pending start and the timer are main-actor owned.
+  // SCStream, the pending start, timers and configuration updates are
+  // main-actor owned.
   private var cancelled = false
+  private var configurationTask: Task<Bool, Never>?
+  private var configurationGeneration: UInt64 = 0
+  private var configuredBackingScale: CGFloat?
   private var ownerIsActive: Bool {
     AutoQualityPolicy.ownerIsActive(
       frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
@@ -190,6 +194,8 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     qualityTask = nil
     statsTimer?.invalidate()
     statsTimer = nil
+    configurationTask?.cancel()
+    configurationTask = nil
     if let stream { stream.stopCapture { _ in } }
     stream = nil
     sampleQueue.async { [self] in
@@ -210,19 +216,35 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   }
 
   @MainActor func windowDidResize(width: Double, height: Double) {
+    guard width.isFinite, height.isFinite, width > 0, height > 0, !cancelled else { return }
     let size = CGSize(width: width, height: height)
-    guard size.width > 0, size.height > 0, !cancelled else { return }
+    guard abs(size.width - captureSize.width) >= 1 || abs(size.height - captureSize.height) >= 1
+    else { return }
     captureSize = size
     sampleQueue.async { [self] in
       encoder?.invalidate()
       encoder = nil
     }
-    let fps = sampleQueue.sync { profile.fps }
-    let configuration = makeConfiguration(fps: fps)
-    Task { [weak self] in
-      guard let self, let stream = self.stream, self.stream === stream else { return }
-      _ = try? await stream.updateConfiguration(configuration)
+    scheduleResizeConfiguration()
+  }
+
+  /// Queues a configuration update behind any in-flight quality update so
+  /// ScreenCaptureKit never receives concurrent updates.
+  @MainActor private func scheduleResizeConfiguration() {
+    guard stream != nil else { return }
+    configurationGeneration &+= 1
+    let generation = configurationGeneration
+    let previous = configurationTask
+    let task = Task { [weak self] () -> Bool in
+      if let previous { _ = await previous.value }
+      guard let self, !self.cancelled, !Task.isCancelled, let stream = self.stream,
+            generation == self.configurationGeneration
+      else { return false }
+      let fps = self.sampleQueue.sync { self.profile.fps }
+      let configuration = self.makeConfiguration(fps: fps)
+      return (try? await stream.updateConfiguration(configuration)) != nil
     }
+    configurationTask = task
   }
 
   @MainActor private func enqueueQuality(for profile: (fps: Int, bitrate: Int)) {
@@ -234,24 +256,33 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
   @MainActor private func applyNextQuality() {
     guard !cancelled, qualityTask == nil, let stream,
-          sampleQueue.sync(execute: { encoder != nil }),
           let request = qualityQueue.next()
     else { return }
     qualityTask = Task { [weak self] in
       guard let self else { return }
       let target = request.value
-      let configuration = self.makeConfiguration(fps: target.fps)
-      var applied = false
-      if (try? await stream.updateConfiguration(configuration)) != nil,
-         !self.cancelled, !Task.isCancelled, self.stream === stream {
-        applied = self.sampleQueue.sync {
-          guard let encoder = self.encoder else { return false }
+      let previous = self.configurationTask
+      let update = Task { [weak self] () -> Bool in
+        if let previous { _ = await previous.value }
+        guard let self, !self.cancelled, !Task.isCancelled, self.stream === stream
+        else { return false }
+        let configuration = self.makeConfiguration(fps: target.fps)
+        guard (try? await stream.updateConfiguration(configuration)) != nil,
+              !self.cancelled, !Task.isCancelled, self.stream === stream
+        else { return false }
+        return self.sampleQueue.sync {
           let profile = (fps: target.fps, bitrate: target.bitrate)
+          guard let encoder = self.encoder else {
+            self.profile = profile
+            return true
+          }
           guard encoder.update(profile: profile) else { return false }
           self.profile = profile
           return true
         }
       }
+      self.configurationTask = update
+      let applied = await update.value
       guard !self.cancelled, !Task.isCancelled, self.stream === stream else { return }
       let latest = self.qualityQueue.complete(request)
       self.qualityTask = nil
@@ -265,12 +296,15 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   }
 
   @MainActor private func makeConfiguration(fps: Int) -> SCStreamConfiguration {
-    let scale = NSScreen.main?.backingScaleFactor ?? 2
-    let width = min(2560, max(320, Int(captureSize.width * scale)))
-    let height = min(1600, max(200, Int(captureSize.height * scale)))
+    let frame = liveWindowFrame() ?? window.frame
+    let scale = CaptureGeometry.backingScale(for: frame)
+    configuredBackingScale = scale
+    let pixels = CaptureGeometry.pixelSize(windowPoints: captureSize, backingScale: scale)
+      ?? (width: Int(CaptureGeometry.minPixels.width),
+          height: Int(CaptureGeometry.minPixels.height))
     let configuration = SCStreamConfiguration()
-    configuration.width = width
-    configuration.height = height
+    configuration.width = pixels.width
+    configuration.height = pixels.height
     configuration.pixelFormat = kCVPixelFormatType_32BGRA
     configuration.colorSpaceName = CGColorSpace.sRGB
     configuration.minimumFrameInterval = CMTime(
@@ -299,9 +333,16 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       SCFrameStatus(rawValue: raw) == .complete,
       let buffer = CMSampleBufferGetImageBuffer(sampleBuffer)
     else { return }
+    let width = CVPixelBufferGetWidth(buffer)
+    let height = CVPixelBufferGetHeight(buffer)
+    if let current = encoder,
+       current.pixelSize.width != width || current.pixelSize.height != height {
+      current.invalidate()
+      encoder = nil
+    }
     if encoder == nil {
       let created = VideoEncoder(
-        width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
+        width: width, height: height,
         profile: profile, send: send,
         onEncoded: { [weak self] millis, byteCount in self?.record(millis, byteCount) })
       guard created.isAvailable else {
@@ -332,7 +373,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     lock.unlock()
   }
 
-  private func startTimer() {
+  @MainActor private func startTimer() {
     statsTimer?.invalidate()
     lock.withLock {
       pendingFrames = 0
@@ -340,12 +381,50 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       encodeMillis.removeAll(keepingCapacity: true)
     }
     startedAt = VideoStatistics.now()
-    statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-      self?.publish()
+    // The shared timer publishes stats and also notices external resizes and
+    // backing-scale changes.
+    let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.observeWindowFrame()
+        self.publish()
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    statsTimer = timer
+  }
+
+  @MainActor private func liveWindowFrame() -> CGRect? {
+    guard
+      let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.windowID)
+        as? [[String: Any]],
+      let row = rows.first(where: {
+        ($0[kCGWindowNumber as String] as? CGWindowID) == window.windowID
+      }),
+      let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+      let frame = CGRect(dictionaryRepresentation: bounds),
+      frame.origin.x.isFinite, frame.origin.y.isFinite,
+      frame.width.isFinite, frame.height.isFinite,
+      frame.width > 0, frame.height > 0
+    else { return nil }
+    return frame
+  }
+
+  @MainActor private func observeWindowFrame() {
+    guard !cancelled, let frame = liveWindowFrame() else { return }
+    let size = frame.size
+    if abs(size.width - captureSize.width) >= 1 || abs(size.height - captureSize.height) >= 1 {
+      windowDidResize(width: Double(size.width), height: Double(size.height))
+      return
+    }
+    let scale = CaptureGeometry.backingScale(for: frame)
+    if let configured = configuredBackingScale, abs(scale - configured) > 0.001 {
+      configuredBackingScale = scale
+      scheduleResizeConfiguration()
     }
   }
 
-  private func publish() {
+  @MainActor private func publish() {
     let now = VideoStatistics.now()
     let elapsed = VideoStatistics.seconds(from: startedAt, to: now)
     guard elapsed > 0 else { return }

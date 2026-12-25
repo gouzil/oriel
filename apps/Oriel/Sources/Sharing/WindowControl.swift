@@ -42,6 +42,34 @@ struct WindowControlResult: Codable, Equatable {
   var height: Double?
 }
 
+extension WindowControlResult {
+  private static let focusPauseMessage = "接收窗口未聚焦"
+
+  /// The message with a single leading "只读 · " status prefix removed.
+  var readOnlyDetail: String {
+    let prefix = "只读 · "
+    return message.hasPrefix(prefix) ? String(message.dropFirst(prefix.count)) : message
+  }
+
+  /// The expected pause while the receiver window is not focused. It is a
+  /// prompt to activate the window, not a control failure.
+  var isFocusPause: Bool {
+    outcome != .applied && readOnlyDetail == Self.focusPauseMessage
+  }
+
+  /// A control failure other than the expected focus pause.
+  var isRealFailure: Bool {
+    outcome != .applied && !isFocusPause
+  }
+}
+
+struct ViewerControlState: Equatable {
+  var authorized = false
+  var requested = false
+  var canRequest = false
+  var status: WindowControlResult?
+}
+
 enum WindowControlAvailability: Equatable {
   case available
   case paused(String)

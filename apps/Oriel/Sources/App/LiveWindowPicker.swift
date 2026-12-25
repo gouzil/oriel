@@ -20,6 +20,7 @@ struct LiveWindowPicker: View {
   var body: some View {
     let catalog = model.pickerCatalog
     let selected = selection.flatMap(catalog.window)
+    let controlAuthorized = watchingControlAuthorized
     VStack(spacing: 0) {
       WindowPickerView(
         catalog: catalog, history: history, selection: selected?.id,
@@ -31,18 +32,27 @@ struct LiveWindowPicker: View {
             Label(watching, systemImage: "play.rectangle")
               .lineLimit(1)
             Spacer()
+            if controlAuthorized, let id = model.watchingWindow {
+              Button("返回控制窗口") { model.focusWindow(window: id) }.controlSize(.small)
+            }
             Button("停止观看") { model.stopWatching() }.controlSize(.small)
           }
           if let problem = model.videoProblem {
             Text(problem).font(.caption).foregroundStyle(.red).lineLimit(2)
-          } else if let control = model.controlStatus, control.outcome != .applied {
+          } else if let control = model.controlStatus, control.isRealFailure {
             Text(control.message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-          } else if let stats = model.viewerStats {
-            Text(stats.summary).font(.caption).foregroundStyle(.secondary)
-          } else if model.phase == .reconnecting {
-            Text("正在重连…").font(.caption).foregroundStyle(.secondary)
           } else {
-            Text("连接中…").font(.caption).foregroundStyle(.secondary)
+            if controlAuthorized {
+              Text("可操作 · 点击接收窗口画面控制")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            if let stats = model.viewerStats {
+              Text(stats.summary).font(.caption).foregroundStyle(.secondary)
+            } else if model.phase == .reconnecting {
+              Text("正在重连…").font(.caption).foregroundStyle(.secondary)
+            } else {
+              Text("连接中…").font(.caption).foregroundStyle(.secondary)
+            }
           }
           if model.features.contains(.videoFEC) {
             Toggle("弱网纠错（FEC，新窗口生效）", isOn: $model.videoFEC)
@@ -65,6 +75,14 @@ struct LiveWindowPicker: View {
     }.onChange(of: selected?.id) { _, target in
       if target == nil { selection = nil }
     }
+  }
+
+  private var watchingControlAuthorized: Bool {
+    guard model.phase == .viewing, model.features.contains(.windowControl),
+      let id = model.watchingWindow,
+      let item = model.access?.viewableWindows.first(where: { $0.id == id })
+    else { return false }
+    return item.control
   }
 
   private func select(_ target: WindowTarget) {

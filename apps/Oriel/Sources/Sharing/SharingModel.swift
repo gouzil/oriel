@@ -431,8 +431,7 @@ final class SharingModel: ObservableObject {
       for (stream, session) in watched {
         guard let item = next.viewableWindows.first(where: { $0.id == session.id }) else { continue }
         let authorized = item.control && features.contains(.windowControl)
-        session.window.updateControl(
-          authorized: authorized, status: controlStatusesByStream[stream])
+        session.window.updateControl(viewerControlState(for: stream))
         if authorized, session.window.isFocused { sendFocus(true, stream: stream) }
         if !authorized { controlStatusesByStream.removeValue(forKey: stream) }
       }
@@ -454,8 +453,10 @@ final class SharingModel: ObservableObject {
         guard let session = watched.values.first(where: { $0.id == result.id }),
           result.revision == access?.revision else { return }
         controlStatusesByStream[session.stream] = result
-        session.window.updateControl(
-          authorized: controlAuthorized(for: session.stream), status: result)
+        session.window.updateControl(viewerControlState(for: session.stream))
+        if result.outcome == .applied, let width = result.width, let height = result.height {
+          session.window.applyRemoteSize(width: width, height: height)
+        }
         syncWatchSummary()
       } else {
         operationResult = try decoder.decode(OperationResult.self, from: body)
@@ -465,8 +466,7 @@ final class SharingModel: ObservableObject {
       guard let session = watched.values.first(where: { $0.id == result.id }),
         result.revision == access?.revision else { return }
       controlStatusesByStream[session.stream] = result
-      session.window.updateControl(
-        authorized: controlAuthorized(for: session.stream), status: result)
+      session.window.updateControl(viewerControlState(for: session.stream))
       syncWatchSummary()
     default:
       throw SharingError.invalidMessage
@@ -623,7 +623,7 @@ final class SharingModel: ObservableObject {
     viewerStatsByStream.removeValue(forKey: stream)
     controlStatusesByStream.removeValue(forKey: stream)
     syncWatchSummary()
-    configureViewer(viewer, connection: connection, stream: stream)
+    configureViewer(viewer, id: id, connection: connection, stream: stream)
     viewer.show()
     do {
       try channel.setVideoStreams(Array(watched.keys))
@@ -643,7 +643,9 @@ final class SharingModel: ObservableObject {
     }
   }
 
-  private func configureViewer(_ viewer: ViewerWindow, connection: UUID, stream: UInt64) {
+  private func configureViewer(
+    _ viewer: ViewerWindow, id: String, connection: UUID, stream: UInt64
+  ) {
     viewer.canPresent = { [weak self] in self?.canPresent(connection: connection, stream: stream) == true }
     viewer.onFirstPicture = { [weak self] in
       guard self?.canPresent(connection: connection, stream: stream) == true else { return }
@@ -660,6 +662,9 @@ final class SharingModel: ObservableObject {
     viewer.onGesture = { [weak self] action, start, end in
       self?.sendControl(action, stream: stream, start: start, end: end)
     }
+    viewer.onRequestControl = { [weak self] in
+      self?.request(.controlRequest, window: id)
+    }
     viewer.onResize = { [weak self] size in
       guard self?.watched[stream]?.window.isFocused == true else { return }
       self?.sendControl(
@@ -668,9 +673,7 @@ final class SharingModel: ObservableObject {
     viewer.onFocus = { [weak self] focused in self?.sendFocus(focused, stream: stream) }
     viewer.onRetryReconnect = { [weak self] in self?.retryReconnectNow() }
     viewer.onEndReconnect = { [weak self] in self?.endReconnect() }
-    viewer.updateControl(
-      authorized: controlAuthorized(for: stream),
-      status: controlStatusesByStream[stream])
+    viewer.updateControl(viewerControlState(for: stream))
     viewer.onClose = { [weak self] in
       guard self?.videoLink == connection, self?.watched[stream] != nil else { return }
       self?.stopViewer(stream: stream, notifySource: true)
@@ -722,6 +725,11 @@ final class SharingModel: ObservableObject {
         }
       }
     }
+  }
+
+  func focusWindow(window id: String) {
+    guard let session = watched.values.first(where: { $0.id == id }) else { return }
+    session.window.activate()
   }
 
   private func stopViewer(stream: UInt64, notifySource: Bool) {
@@ -973,7 +981,7 @@ final class SharingModel: ObservableObject {
     viewerStatsByStream.removeValue(forKey: stream)
     viewerProblemsByStream.removeValue(forKey: stream)
     controlStatusesByStream.removeValue(forKey: stream)
-    configureViewer(viewer, connection: connection, stream: stream)
+    configureViewer(viewer, id: entry.id, connection: connection, stream: stream)
     syncWatchSummary()
     do {
       try channel.setVideoStreams(Array(watched.keys))
@@ -1085,6 +1093,23 @@ final class SharingModel: ObservableObject {
       access?.viewableWindows.first(where: { $0.id == session.id })?.control == true
     else { return false }
     return true
+  }
+
+  private func viewerControlState(for stream: UInt64) -> ViewerControlState {
+    let authorized = controlAuthorized(for: stream)
+    guard let session = watched[stream],
+      let item = access?.viewableWindows.first(where: { $0.id == session.id })
+    else {
+      return ViewerControlState(
+        authorized: authorized, requested: false, canRequest: false,
+        status: controlStatusesByStream[stream])
+    }
+    let requested = item.controlRequested && !authorized
+    let canRequest = !authorized && !requested
+      && features.contains(.windowControl) && features.contains(.controlRequests)
+    return ViewerControlState(
+      authorized: authorized, requested: requested, canRequest: canRequest,
+      status: controlStatusesByStream[stream])
   }
 
   private func sendFocus(_ focused: Bool, stream: UInt64? = nil) {

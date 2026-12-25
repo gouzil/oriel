@@ -77,7 +77,11 @@ build/video-quality-checks
 build/source-scope-checks
 build/viewer-scope-checks
 build/access-checks --check-window-control-loopback
+build/access-checks --check-window-control-unavailable
 build/access-checks --check-reconnect-backoff
+build/access-checks --check-capture-geometry
+build/access-checks --check-viewer-layout
+build/access-checks --check-ax-window-match
 build/access-checks --check-scoped-video-schema
 build/access-checks --check-scoped-video-compatibility
 build/access-checks --check-video-loopback
