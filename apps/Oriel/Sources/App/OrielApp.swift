@@ -30,6 +30,13 @@ final class AppState: ObservableObject {
       let model = SharingModel(
         name: Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
         store: store, windows: MacWindows())
+      let discovery = self.discovery
+      model.peerResolver = { [weak discovery] pin in
+        discovery?.machines.first { $0.id == pin }
+      }
+      model.refreshPeer = { [weak discovery] _ in
+        discovery?.refresh()
+      }
       try await model.start()
       guard let port = model.transport?.port else { throw SharingError.unreachable }
       discovery.start(name: model.name, port: port, certificate: store.saved.identity.certificate)

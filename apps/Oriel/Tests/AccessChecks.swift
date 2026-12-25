@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import ScreenCaptureKit
 import Security
@@ -171,6 +172,10 @@ private enum AccessChecks {
       checkReconnectBackoff()
       return
     }
+    if args.dropFirst() == ["--check-dial-addresses"] {
+      try await checkDialAddresses()
+      return
+    }
     if args.dropFirst() == ["--check-video-stream-quota"] {
       checkVideoStreamQuota()
       return
@@ -212,6 +217,12 @@ private enum AccessChecks {
     probe.model = model
     let bonjour = args.contains("--bonjour")
     let discovery = Discovery(type: "_oriel-check._udp.")
+    model.peerResolver = { [weak discovery] pin in
+      discovery?.machines.first { $0.id == pin }
+    }
+    model.refreshPeer = { [weak discovery] _ in
+      discovery?.refresh()
+    }
     try await model.start(address: bonjour ? "[::]:0" : "[::1]:0")
     let port = model.transport!.port
     let cert = store.saved.identity.certificate
@@ -237,6 +248,8 @@ private enum AccessChecks {
             "control": access?.windows.filter(\.control).map(\.id) ?? [],
             "operation": model.operationResult?.rawValue ?? "",
             "connections": model.connectionCount,
+            "accessRevision": access?.revision ?? 0,
+            "inventoryReady": access?.inventoryReady ?? false,
             "retiredBeforeSave": probe.checked,
             "nearby": discovery.machines.map(\.name), "discoveryError": discovery.problem ?? "",
           ]
@@ -252,10 +265,12 @@ private enum AccessChecks {
             else { throw SharingError.unreachable }
             mac = found
           } else {
+            let addresses = command["addresses"] as? [String]
+              ?? [command["address"] as! String]
             mac = try DiscoveredMac(
               name: command["name"] as! String,
               certificate: Data(base64Encoded: command["cert"] as! String)!,
-              addresses: [command["address"] as! String])
+              addresses: addresses)
           }
           model.connect(mac)
         case "match": model.confirmCode()
@@ -1046,6 +1061,62 @@ private enum AccessChecks {
     backoff.reset()
     precondition(backoff.next() == 250)
     print("PASS  reconnect backoff grows to five seconds and resets after a stable session")
+  }
+
+  @MainActor private static func checkDialAddresses() async throws {
+    let sourceStore = try DeviceStore(data: nil) { _ in }
+    let viewerStore = try DeviceStore(data: nil) { _ in }
+    let listener = try await LocalTransport(
+      identity: sourceStore.saved.identity, address: "[::1]:0")
+    defer { listener.stop() }
+    let dialer = try await LocalTransport(identity: viewerStore.saved.identity, address: "[::1]:0")
+    defer { dialer.stop() }
+    // A bound UDP socket on loopback that never answers is a deterministic
+    // black hole: serial dialling waits the full 5 s handshake timeout here,
+    // while a staggered dial reaches the listener on the next candidate.
+    let blackhole = socket(AF_INET6, SOCK_DGRAM, 0)
+    precondition(blackhole >= 0)
+    defer { close(blackhole) }
+    var bindAddress = sockaddr_in6()
+    bindAddress.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+    bindAddress.sin6_family = sa_family_t(AF_INET6)
+    bindAddress.sin6_addr = in6addr_loopback
+    bindAddress.sin6_port = 0
+    let bound = withUnsafePointer(to: &bindAddress) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+        bind(blackhole, address, socklen_t(MemoryLayout<sockaddr_in6>.size))
+      }
+    }
+    precondition(bound == 0)
+    var local = sockaddr_in6()
+    var length = socklen_t(MemoryLayout<sockaddr_in6>.size)
+    let named = withUnsafeMutablePointer(to: &local) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+        getsockname(blackhole, address, &length)
+      }
+    }
+    precondition(named == 0)
+    let deadPort = UInt16(bigEndian: local.sin6_port)
+    let target = try DiscoveredMac(
+      name: "Synthetic multi-address source",
+      certificate: sourceStore.saved.identity.certificate,
+      addresses: [
+        "[::1]:\(deadPort)",
+        "[::1]:\(listener.port)",
+      ])
+    async let accepted = listener.accept()
+    let started = ContinuousClock.now
+    let viewer = try await dialer.connect(to: target)
+    defer { viewer.close() }
+    let elapsed = ContinuousClock.now - started
+    precondition(elapsed < .seconds(2), "dial waited for unreachable addresses: \(elapsed)")
+    try viewer.send(
+      .hello, Hello(name: "Synthetic viewer", purpose: .resume, features: .supported))
+    let source = try await accepted
+    defer { source.close() }
+    let (hello, _) = try await source.receive()
+    precondition(hello == MessageKind.hello.rawValue)
+    print("PASS  dial races unreachable addresses and returns the reachable session")
   }
 
   private static func checkVideoStreamQuota() {

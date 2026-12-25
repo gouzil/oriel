@@ -3,8 +3,8 @@ mod video;
 mod wire;
 
 use std::fmt::Display;
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use video::{FrameSink, VideoCounters, VideoReader};
 use rustls::pki_types::CertificateDer;
 use tokio::sync::{mpsc, Mutex, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 pub use wire::Packet;
 
 uniffi::setup_scaffolding!();
@@ -57,13 +57,48 @@ pub struct Node {
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+// Start each additional candidate a short step after the previous one, so a
+// dead address cannot hold up a reachable sibling while still not flooding
+// the network when every candidate is live.
+const DIAL_STAGGER: Duration = Duration::from_millis(150);
+
+fn is_link_local(ip: &Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+async fn dial_address(
+    endpoint: &Endpoint,
+    config: quinn::ClientConfig,
+    addr: SocketAddr,
+    port: u16,
+    expected: String,
+    deadline: Instant,
+) -> Result<Arc<Link>, CoreError> {
+    let connecting = endpoint
+        .connect_with(config, addr, tls::SERVER_NAME)
+        .map_err(failure)?;
+    let conn = timeout_at(deadline, connecting)
+        .await
+        .map_err(|_| failure("deadline has elapsed"))?
+        .map_err(failure)?;
+    let (send, recv) = timeout_at(deadline, conn.open_bi())
+        .await
+        .map_err(|_| failure("deadline has elapsed"))?
+        .map_err(failure)?;
+    let link = Link::new(conn, send, recv, port)?;
+    if link.info.peer_pin != expected {
+        link.close();
+        return Err(failure("peer public key changed"));
+    }
+    Ok(link)
+}
 
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn listen(identity: DeviceIdentity, address: String) -> Result<Arc<Node>, CoreError> {
     let endpoint = Endpoint::server(tls::server(&identity)?, address.parse().map_err(failure)?)
         .map_err(failure)?;
     let listener = endpoint.clone();
-    let (ready, incoming) = mpsc::channel(4);
+    let (ready, incoming) = mpsc::channel(8);
     let limit = Arc::new(Semaphore::new(8));
     let port = endpoint.local_addr().map_err(failure)?.port();
     tokio::spawn(async move {
@@ -81,7 +116,10 @@ pub async fn listen(identity: DeviceIdentity, address: String) -> Result<Arc<Nod
                     Link::new(conn, send, recv, port)
                 };
                 if let Ok(Ok(link)) = timeout(HANDSHAKE_TIMEOUT, handshake).await {
-                    let _ = ready.try_send(link);
+                    // Keep the permit until the link is queued so a busy
+                    // accept loop applies backpressure instead of silently
+                    // dropping completed handshakes.
+                    let _ = ready.send(link).await;
                 }
             });
         }
@@ -116,20 +154,80 @@ impl Node {
         let addr: SocketAddr = address.parse().map_err(failure)?;
         let expected = tls::pin(&certificate)?;
         let config = tls::client(&self.identity, &certificate)?;
-        let connecting = self
-            .endpoint
-            .connect_with(config, addr, tls::SERVER_NAME)
-            .map_err(failure)?;
-        let conn = timeout(HANDSHAKE_TIMEOUT, connecting)
-            .await
-            .map_err(failure)?
-            .map_err(failure)?;
-        let (send, recv) = conn.open_bi().await.map_err(failure)?;
-        let link = Link::new(conn, send, recv, self.port()?)?;
-        if link.info.peer_pin != expected {
-            return Err(failure("peer public key changed"));
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        dial_address(
+            &self.endpoint,
+            config,
+            addr,
+            self.port()?,
+            expected,
+            deadline,
+        )
+        .await
+    }
+
+    /// Races all candidate addresses and returns the first verified session.
+    /// Discovery can surface addresses for interfaces that are unreachable
+    /// from this peer; starting dials on a short stagger keeps those from
+    /// serialising a 5 s handshake timeout per address.
+    pub async fn dial_any(
+        &self,
+        addresses: Vec<String>,
+        certificate: Vec<u8>,
+    ) -> Result<Arc<Link>, CoreError> {
+        let expected = tls::pin(&certificate)?;
+        let config = tls::client(&self.identity, &certificate)?;
+        let port = self.port()?;
+        let mut seen = HashSet::new();
+        let mut parsed = Vec::new();
+        let mut parse_error = None;
+        for text in addresses {
+            match text.parse::<SocketAddr>() {
+                Ok(addr) if seen.insert(addr) => parsed.push(addr),
+                Ok(_) => {}
+                Err(error) => parse_error = Some(failure(error)),
+            }
         }
-        Ok(link)
+        if parsed.is_empty() {
+            return Err(parse_error.unwrap_or_else(|| failure("no candidate addresses")));
+        }
+        // Prefer routable addresses; keep discovery order within each class.
+        parsed.sort_by_key(|addr| matches!(addr.ip(), IpAddr::V6(ip) if is_link_local(&ip)));
+        let start = Instant::now();
+        let deadline = start + HANDSHAKE_TIMEOUT;
+        let mut attempts = tokio::task::JoinSet::new();
+        for (index, addr) in parsed.into_iter().enumerate() {
+            let endpoint = self.endpoint.clone();
+            let config = config.clone();
+            let expected = expected.clone();
+            attempts.spawn(async move {
+                let delay = DIAL_STAGGER
+                    .saturating_mul(index as u32)
+                    .min(Duration::from_secs(2));
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                dial_address(&endpoint, config, addr, port, expected, deadline).await
+            });
+        }
+        let mut last_error = None;
+        let raced = timeout_at(deadline, async {
+            while let Some(result) = attempts.join_next().await {
+                match result {
+                    Ok(Ok(link)) => return Ok(link),
+                    Ok(Err(error)) => last_error = Some(error),
+                    Err(_) => {}
+                }
+            }
+            Err(last_error
+                .take()
+                .unwrap_or_else(|| failure("all candidate addresses failed")))
+        })
+        .await;
+        match raced {
+            Ok(result) => result,
+            Err(_) => Err(last_error.unwrap_or_else(|| failure("deadline has elapsed"))),
+        }
     }
 
     pub fn stop(&self) {
@@ -418,6 +516,53 @@ mod tests {
             .unwrap();
         let address = format!("[::1]:{}", source.port().unwrap());
         assert!(viewer.dial(address, old.certificate).await.is_err());
+        source.stop();
+        viewer.stop();
+    }
+
+    #[tokio::test]
+    async fn dial_any_starts_later_candidates_without_waiting_for_dead_ones() {
+        let source_identity = create_identity().unwrap();
+        let certificate = source_identity.certificate.clone();
+        let source = listen(source_identity, "[::1]:0".into()).await.unwrap();
+        let viewer = listen(create_identity().unwrap(), "[::1]:0".into())
+            .await
+            .unwrap();
+        let accepted = tokio::spawn({
+            let source = source.clone();
+            async move { source.accept().await.unwrap() }
+        });
+        let reachable = format!("[::1]:{}", source.port().unwrap());
+        // A black-holed address and a link-local address on the loopback scope
+        // would each take the full handshake timeout if dialed serially.
+        let candidates = vec![
+            "192.0.2.1:9".to_string(),
+            "[fe80::1%1]:9".to_string(),
+            reachable.clone(),
+            reachable,
+        ];
+        let started = std::time::Instant::now();
+        let link = viewer.dial_any(candidates, certificate).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "dial_any waited for dead candidates: {:?}",
+            started.elapsed()
+        );
+        // The listener only hands out a Link after the first stream data
+        // arrives, so write before awaiting accept.
+        link.send(Packet {
+            kind: 1,
+            payload: b"hello".to_vec(),
+        })
+        .unwrap();
+        let source_link = accepted.await.unwrap();
+        let packet = timeout(Duration::from_secs(2), source_link.receive())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.payload, b"hello");
+        link.close();
+        source_link.close();
         source.stop();
         viewer.stop();
     }

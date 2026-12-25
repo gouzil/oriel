@@ -5,6 +5,7 @@ import contextlib
 import json
 from pathlib import Path
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,7 @@ def run(directory, bonjour):
                 viewer_status["phase"] == "viewing"
                 and source_status["phase"] == "hosting"
                 and viewer_status["connections"] > before["connections"]
+                and viewer_status["inventoryReady"]
             ):
                 break
             time.sleep(0.05)
@@ -137,6 +139,52 @@ def run(directory, bonjour):
             )
         assert viewer_status["windows"] == [] and source_status["windows"] == []
         print("PASS  dropped control link reconnects with a fresh verified session", flush=True)
+
+        if bonjour:
+            # Restart the source with the same identity on a new random port.
+            # The viewer must refresh discovery instead of redialling the old
+            # endpoint forever. Hold the old port so the restart must change it.
+            before = viewer.command("status")["connections"]
+            old_port = source.identity["port"]
+            source.command("stop")
+            source.process.wait(timeout=5)
+            hold = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            try:
+                hold.bind(("::", old_port))
+            except OSError:
+                hold.close()
+                hold = None
+            try:
+                restarted = stack.enter_context(Peer(directory, "source", host_name, bonjour))
+            finally:
+                if hold is not None:
+                    hold.close()
+            new_port = restarted.identity["port"]
+            assert new_port != old_port, f"restarted source reused port {old_port}"
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                viewer_status = viewer.command("status")
+                source_status = restarted.command("status")
+                if (
+                    viewer_status["phase"] == "viewing"
+                    and source_status["phase"] == "hosting"
+                    and viewer_status["connections"] > before
+                    and viewer_status["inventoryReady"]
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(
+                    f"viewer did not reconnect to a restarted source: "
+                    f"viewer={viewer_status} source={source_status} "
+                    f"old_port={old_port} new_port={new_port}"
+                )
+            assert viewer_status["endpoints"].split(" → ")[-1].endswith(f":{new_port}"), (
+                f"viewer reconnected to a different endpoint: {viewer_status['endpoints']} "
+                f"(new port {new_port})"
+            )
+            print("PASS  restarted source on a new port is found again", flush=True)
+            source = restarted
 
         source.command("permissions", recording=True, ax=False)
         source.wait(localWindows=["A", "B"])

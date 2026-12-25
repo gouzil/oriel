@@ -20,6 +20,11 @@ final class SharingModel: ObservableObject {
   private var deadline: Task<Void, Never>?
   private var attempt = UUID()
 
+  /// Looks up the latest discovered entry for a pinned device. Wired by
+  /// AppState from Discovery so reconnects never dial a frozen address list.
+  var peerResolver: ((String) -> DiscoveredMac?)?
+  var refreshPeer: ((String) -> Void)?
+
   @Published private(set) var phase = Phase.idle
   @Published private(set) var side: Side?
   @Published private(set) var peerName = ""
@@ -67,6 +72,7 @@ final class SharingModel: ObservableObject {
   }
   private var reconnectContext: ReconnectContext?
   private var reconnectTask: Task<Void, Never>?
+  private var reconnectLoopToken = UUID()
   private var reconnectStableTask: Task<Void, Never>?
   private var reconnectBackoff = ReconnectBackoff()
   private var reconnectAwaitingAccess = false
@@ -133,7 +139,13 @@ final class SharingModel: ObservableObject {
   }
 
   func connect(_ mac: DiscoveredMac) {
-    guard phase == .idle, let transport else { return }
+    guard phase == .idle else { return }
+    refreshPeer?(mac.id)
+    startConnect(peerResolver?(mac.id) ?? mac, retryOnRefresh: true)
+  }
+
+  private func startConnect(_ mac: DiscoveredMac, retryOnRefresh: Bool) {
+    guard let transport else { return }
     let purpose: Purpose = peers[mac.id]?.canConnectToSource == true ? .resume : .pair
     self.purpose = purpose
     target = mac
@@ -160,6 +172,18 @@ final class SharingModel: ObservableObject {
             name: name, purpose: purpose,
             features: purpose == .resume ? .supported : nil))
       } catch {
+        guard current == attempt else { return }
+        if retryOnRefresh {
+          // A network change can leave the cached Bonjour addresses stale.
+          // Give the search triggered above a moment to resolve again.
+          try? await Task.sleep(for: .milliseconds(500))
+          if current == attempt, let refreshed = peerResolver?(mac.id),
+            refreshed.addresses != mac.addresses || refreshed.name != mac.name
+          {
+            startConnect(refreshed, retryOnRefresh: false)
+            return
+          }
+        }
         if current == attempt { reset("连接失败 · \(error.localizedDescription)") }
       }
     }
@@ -185,6 +209,7 @@ final class SharingModel: ObservableObject {
           guard channel === link else { return }
           if let kind = MessageKind(rawValue: raw) {
             do { try await receive(kind, body, from: link) } catch {
+              guard channel === link else { return }
               reset(error.localizedDescription)
               return
             }
@@ -196,7 +221,9 @@ final class SharingModel: ObservableObject {
           reset(notice)
           return
         }
-        if side == .viewer, phase == .viewing || phase == .hello {
+        if side == .viewer, phase == .viewing || phase == .hello,
+          purpose == .resume || reconnectContext != nil
+        {
           if reconnectContext == nil {
             beginViewerReconnect()
           } else {
@@ -216,6 +243,11 @@ final class SharingModel: ObservableObject {
           beginSourceReconnect(link.peerPin)
           return
         }
+        if side == .source, phase == .hello, let pin = reconnectPeerPin {
+          // The viewer's retry dropped mid-handshake; keep waiting for it.
+          beginSourceReconnect(pin)
+          return
+        }
         let resume = phase == .paired && side == .viewer ? target : nil
         let message = phase == .closing ? notice : phase == .paired ? "配对已完成" : "连接已断开"
         reset(message)
@@ -230,15 +262,22 @@ final class SharingModel: ObservableObject {
     deadline = Task {
       do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
       guard current == attempt else { return }
+      if phase == .closing { reset(notice); return }
       if reconnectContext != nil {
-        guard phase != .viewing else { return }
+        guard phase == .viewing, reconnectAwaitingAccess else { return }
+        // The resumed session never sent its access snapshot; start over.
+        channel?.stopVideo()
         channel?.close()
         channel = nil
+        receiverStarted = false
+        videoScope.replaceConnection(nil)
         phase = .reconnecting
+        notice = "连接中断，正在重连…"
+        markReconnectWindowsReconnecting()
         ensureReconnectLoop()
         return
       }
-      if phase == .closing || phase == .paired { reset(notice) } else { end(.expired) }
+      if phase == .paired { reset(notice) } else { end(.expired) }
     }
   }
 
@@ -342,6 +381,9 @@ final class SharingModel: ObservableObject {
         if reconnectContext != nil {
           reconnectAwaitingAccess = true
         }
+        // A resumed session must produce its first access snapshot; otherwise
+        // the viewer would sit in .viewing without permissions forever.
+        armDeadline(seconds: 8)
       }
     case (.source, .comparing, .matched):
       phase = .canApprove
@@ -409,6 +451,7 @@ final class SharingModel: ObservableObject {
       requestedPreview = nil
       let grants = Set(next.viewableWindows.map(\.id))
       videoScope.replaceGrants(grants)
+      if reconnectContext == nil { deadline?.cancel() }
       if reconnectAwaitingAccess {
         access = next
         if next.inventoryReady == false { return }
@@ -435,6 +478,7 @@ final class SharingModel: ObservableObject {
         }
         reconnectContext = nil
         reconnectWindows.removeAll()
+        deadline?.cancel()
         notice = ""
         return
       }
@@ -581,6 +625,14 @@ final class SharingModel: ObservableObject {
     host?.stop()
     host = nil
     retireViewer(notifySource: false)
+    reconnectTask?.cancel()
+    reconnectTask = nil
+    reconnectStableTask?.cancel()
+    reconnectStableTask = nil
+    reconnectContext = nil
+    reconnectAwaitingAccess = false
+    reconnectBackoff.reset()
+    reconnectPeerPin = nil
     access = nil
     preview = nil
     requestedPreview = nil
@@ -725,12 +777,7 @@ final class SharingModel: ObservableObject {
       reconnectAwaitingAccess = false
       reconnectBackoff.reset()
       retireViewer(notifySource: false)
-      if channel == nil {
-        reset("已结束重连")
-      } else {
-        phase = .viewing
-        notice = ""
-      }
+      reset("已结束重连")
     } else {
       retireViewer(notifySource: true)
     }
@@ -752,12 +799,7 @@ final class SharingModel: ObservableObject {
         reconnectContext = nil
         reconnectAwaitingAccess = false
         reconnectBackoff.reset()
-        if channel == nil {
-          reset("已结束重连")
-        } else {
-          phase = .viewing
-          notice = ""
-        }
+        reset("已结束重连")
       }
     }
   }
@@ -840,15 +882,16 @@ final class SharingModel: ObservableObject {
   }
 
   private func beginViewerReconnect() {
-    guard side == .viewer, let target else {
+    guard side == .viewer, purpose == .resume || reconnectContext != nil, let target else {
       reset("连接已断开")
       return
     }
+    refreshPeer?(target.id)
+    let resolved = peerResolver?(target.id) ?? target
     detachActiveViewersForReconnect()
     reconnectContext = ReconnectContext(
-      target: target, windows: reconnectWindows.mapValues(\.title))
+      target: resolved, windows: reconnectWindows.mapValues(\.title))
     reconnectAwaitingAccess = false
-    reconnectBackoff.reset()
     reconnectStableTask?.cancel()
     reconnectStableTask = nil
     channel?.stopVideo()
@@ -920,19 +963,7 @@ final class SharingModel: ObservableObject {
   private func closeReconnectWindow(_ id: String) {
     discardReconnectWindow(id)
     guard reconnectContext != nil, reconnectWindows.isEmpty, watched.isEmpty else { return }
-    reconnectTask?.cancel()
-    reconnectTask = nil
-    reconnectStableTask?.cancel()
-    reconnectStableTask = nil
-    reconnectContext = nil
-    reconnectAwaitingAccess = false
-    reconnectBackoff.reset()
-    if channel == nil {
-      reset("已结束重连")
-    } else {
-      phase = .viewing
-      notice = ""
-    }
+    reset("已结束重连")
   }
 
   private func beginSourceReconnect(_ pin: String) {
@@ -958,27 +989,38 @@ final class SharingModel: ObservableObject {
 
   private func ensureReconnectLoop() {
     guard reconnectTask == nil, reconnectContext != nil else { return }
+    let token = UUID()
+    reconnectLoopToken = token
     reconnectTask = Task { [weak self] in
-      await self?.runReconnectLoop()
+      await self?.runReconnectLoop(token)
     }
   }
 
-  private func runReconnectLoop() async {
-    while !Task.isCancelled {
+  private func finishReconnectLoop(_ token: UUID) {
+    if reconnectLoopToken == token { reconnectTask = nil }
+  }
+
+  private func runReconnectLoop(_ token: UUID) async {
+    while !Task.isCancelled, token == reconnectLoopToken {
       guard let context = reconnectContext, let transport else {
-        reconnectTask = nil
+        finishReconnectLoop(token)
         return
       }
+      refreshPeer?(context.target.id)
+      let target = peerResolver?(context.target.id) ?? context.target
+      if target.name != context.target.name || target.addresses != context.target.addresses {
+        reconnectContext = ReconnectContext(target: target, windows: context.windows)
+      }
       do {
-        let link = try await transport.connect(to: context.target)
-        guard link.peerPin == context.target.id else {
+        let link = try await transport.connect(to: target)
+        guard token == reconnectLoopToken, !Task.isCancelled, reconnectContext != nil else {
+          link.close()
+          finishReconnectLoop(token)
+          return
+        }
+        guard link.peerPin == target.id else {
           link.close()
           throw SharingError.invalidMessage
-        }
-        guard !Task.isCancelled, reconnectContext != nil else {
-          link.close()
-          reconnectTask = nil
-          return
         }
         attachReconnect(link)
         purpose = .resume
@@ -986,21 +1028,21 @@ final class SharingModel: ObservableObject {
           .hello,
           Hello(name: name, purpose: .resume, features: .supported))
         let deadline = ContinuousClock.now + .seconds(8)
-        while !Task.isCancelled, reconnectContext != nil, phase == .hello,
-          ContinuousClock.now < deadline {
+        while !Task.isCancelled, token == reconnectLoopToken, reconnectContext != nil,
+          phase == .hello, ContinuousClock.now < deadline {
           try? await Task.sleep(for: .milliseconds(100))
         }
         if phase == .viewing {
-          reconnectTask = nil
+          finishReconnectLoop(token)
           return
         }
       } catch {
-        guard reconnectContext != nil else {
-          reconnectTask = nil
+        guard token == reconnectLoopToken, reconnectContext != nil else {
+          finishReconnectLoop(token)
           return
         }
       }
-      if Task.isCancelled { break }
+      if Task.isCancelled || token != reconnectLoopToken { break }
       let delay = reconnectBackoff.next()
       do {
         try await Task.sleep(for: .milliseconds(delay))
@@ -1008,7 +1050,7 @@ final class SharingModel: ObservableObject {
         break
       }
     }
-    reconnectTask = nil
+    finishReconnectLoop(token)
   }
 
   private func attachReconnect(_ link: ControlChannel) {
@@ -1086,6 +1128,7 @@ final class SharingModel: ObservableObject {
     reconnectContext = nil
     reconnectAwaitingAccess = false
     reconnectBackoff.reset()
+    deadline?.cancel()
     notice = message
     retireViewer(notifySource: false)
     viewerProblem = message
@@ -1106,14 +1149,23 @@ final class SharingModel: ObservableObject {
   }
 
   func retryReconnectNow() {
-    guard side == .viewer, reconnectContext != nil else { return }
+    guard side == .viewer, phase == .viewing || phase == .reconnecting else { return }
+    if reconnectContext == nil {
+      // Access may already be restored while a reconnected window still
+      // waits for its first frame; start a fresh reconnect attempt from here.
+      guard !videoDeadlines.isEmpty else { return }
+      beginViewerReconnect()
+      return
+    }
     reconnectTask?.cancel()
     reconnectTask = nil
     reconnectBackoff.reset()
+    reconnectAwaitingAccess = false
     channel?.close()
     channel = nil
     phase = .reconnecting
     notice = "正在立即重连…"
+    if let pin = reconnectContext?.target.id { refreshPeer?(pin) }
     markReconnectWindowsReconnecting()
     ensureReconnectLoop()
   }
@@ -1163,7 +1215,7 @@ final class SharingModel: ObservableObject {
       preview = nil
       requestedPreview = request
     }
-    do { try channel?.send(kind, request) } catch { reset(error.localizedDescription) }
+    do { try channel?.send(kind, request) } catch { failConnection(error.localizedDescription) }
   }
 
   private func controlAuthorized(for stream: UInt64) -> Bool {
@@ -1231,7 +1283,17 @@ final class SharingModel: ObservableObject {
     do {
       try channel.send(action == .resize ? .resize : .input, event)
     } catch {
-      reset("无法发送窗口控制 · \(error.localizedDescription)")
+      failConnection("无法发送窗口控制 · \(error.localizedDescription)")
+    }
+  }
+
+  /// A viewer whose link dies while sending keeps its windows and reconnects
+  /// instead of dropping the whole session to idle.
+  private func failConnection(_ message: String) {
+    if side == .viewer, phase == .viewing, purpose == .resume {
+      beginViewerReconnect()
+    } else {
+      reset(message)
     }
   }
 }

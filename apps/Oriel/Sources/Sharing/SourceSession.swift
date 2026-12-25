@@ -98,9 +98,12 @@ final class SourceSession: ObservableObject {
             }
           } catch {
             guard active else { return }
-            windows = []
+            // A transient enumeration failure is not an empty inventory.
+            // Keep the previous window list and leave inventoryReady false so
+            // a reconnecting viewer waits for a real snapshot instead of
+            // discarding every restored window.
             inventoryError = error.localizedDescription
-            inventoryReady = true
+            inventoryReady = false
           }
           do { try refreshAccess() } catch {
             failed(error)
