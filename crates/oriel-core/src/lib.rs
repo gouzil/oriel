@@ -4,7 +4,7 @@ mod wire;
 
 use std::fmt::Display;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,9 +61,13 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 // dead address cannot hold up a reachable sibling while still not flooding
 // the network when every candidate is live.
 const DIAL_STAGGER: Duration = Duration::from_millis(150);
+const DIAL_MAX_STAGGER: Duration = Duration::from_secs(2);
 
-fn is_link_local(ip: &Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xffc0) == 0xfe80
+fn is_link_local(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => (ip.segments()[0] & 0xffc0) == 0xfe80,
+    }
 }
 
 async fn dial_address(
@@ -79,11 +83,11 @@ async fn dial_address(
         .map_err(failure)?;
     let conn = timeout_at(deadline, connecting)
         .await
-        .map_err(|_| failure("deadline has elapsed"))?
+        .map_err(|_| failure("connection timed out"))?
         .map_err(failure)?;
     let (send, recv) = timeout_at(deadline, conn.open_bi())
         .await
-        .map_err(|_| failure("deadline has elapsed"))?
+        .map_err(|_| failure("connection timed out"))?
         .map_err(failure)?;
     let link = Link::new(conn, send, recv, port)?;
     if link.info.peer_pin != expected {
@@ -192,9 +196,14 @@ impl Node {
             return Err(parse_error.unwrap_or_else(|| failure("no candidate addresses")));
         }
         // Prefer routable addresses; keep discovery order within each class.
-        parsed.sort_by_key(|addr| matches!(addr.ip(), IpAddr::V6(ip) if is_link_local(&ip)));
+        // IPv4 169.254/16 and IPv6 fe80::/10 are link-local and are often not
+        // reachable from the other Mac's interface.
+        parsed.sort_by_key(|addr| is_link_local(&addr.ip()));
         let start = Instant::now();
-        let deadline = start + HANDSHAKE_TIMEOUT;
+        // Each candidate gets the full handshake budget from its own start;
+        // the overall deadline also covers the longest stagger so a late
+        // candidate is not cut short by an earlier dead one.
+        let overall = start + HANDSHAKE_TIMEOUT + DIAL_MAX_STAGGER;
         let mut attempts = tokio::task::JoinSet::new();
         for (index, addr) in parsed.into_iter().enumerate() {
             let endpoint = self.endpoint.clone();
@@ -203,15 +212,16 @@ impl Node {
             attempts.spawn(async move {
                 let delay = DIAL_STAGGER
                     .saturating_mul(index as u32)
-                    .min(Duration::from_secs(2));
+                    .min(DIAL_MAX_STAGGER);
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
+                let deadline = (start + delay + HANDSHAKE_TIMEOUT).min(overall);
                 dial_address(&endpoint, config, addr, port, expected, deadline).await
             });
         }
         let mut last_error = None;
-        let raced = timeout_at(deadline, async {
+        let raced = timeout_at(overall, async {
             while let Some(result) = attempts.join_next().await {
                 match result {
                     Ok(Ok(link)) => return Ok(link),
@@ -226,7 +236,7 @@ impl Node {
         .await;
         match raced {
             Ok(result) => result,
-            Err(_) => Err(last_error.unwrap_or_else(|| failure("deadline has elapsed"))),
+            Err(_) => Err(failure("connection attempt timed out")),
         }
     }
 
@@ -500,6 +510,14 @@ mod tests {
         fn on_frame(&self, frame: video::ReceivedFrame) {
             let _ = self.0.send(frame);
         }
+    }
+
+    #[test]
+    fn link_local_addresses_are_deprioritized() {
+        assert!(is_link_local(&"169.254.1.1".parse().unwrap()));
+        assert!(is_link_local(&"fe80::1".parse().unwrap()));
+        assert!(!is_link_local(&"192.168.1.1".parse().unwrap()));
+        assert!(!is_link_local(&"fd00::1".parse().unwrap()));
     }
 
     #[tokio::test]

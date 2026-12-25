@@ -24,10 +24,10 @@
 
 ## 已完成的基础验证
 
-- Rust 核心锁定依赖测试 13/13，包含多流回环、发送端任意单分片丢失 FEC 恢复、双缺失不可恢复边界，以及 0/1/5% 确定性分片丢失的 FEC 开关对照。
-- 配对回环 9 项与 Bonjour 10 项（含源机换端口重启后的重连）检查通过。
+- Rust 核心锁定依赖测试 15/15，包含多流回环、发送端任意单分片丢失 FEC 恢复、双缺失不可恢复边界，以及 0/1/5% 确定性分片丢失的 FEC 开关对照。
+- 配对回环 10 项与 Bonjour 11 项（含源机换端口重启后的重连、无 goodbye 重启与观看窗口恢复）检查通过。
 - 接收端解码状态机 9/9，包括真实 HEVC 解码对照。
-- 选择器、指标口径、画质队列、源/接收 scope 状态检查通过。
+- 选择器、指标口径、画质队列、源/接收 scope 状态与源机窗口清单存活检查通过。
 - 多窗口回环、FEC 单分片恢复、旧对端兼容、并发配额/降档检查通过；M4 1–16 路 640×360 预创建扫描和 1/2/5/10 路 1080p 合成编码阶梯全部按计划交付。
 - 1080p 合成编码器 60 fps 与 1 fps 各 30 分钟长稳通过。
 - 根目录使用说明与截图见根目录 `README.md`；画质证据见 `docs/oriel-quality-validation.md`。
@@ -59,6 +59,7 @@ build/viewer-scope-checks
 build/access-checks --check-window-control-loopback
 build/access-checks --check-reconnect-backoff
 build/access-checks --check-dial-addresses
+build/access-checks --check-source-inventory
 build/access-checks --check-scoped-video-schema
 build/access-checks --check-scoped-video-compatibility
 build/access-checks --check-video-loopback

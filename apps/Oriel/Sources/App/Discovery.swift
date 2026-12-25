@@ -33,10 +33,18 @@ final class Discovery: NSObject, ObservableObject, NetServiceDelegate, NetServic
   private var refreshPending = Set<String>()
   private var refreshGeneration = 0
   private var refreshCleanup: DispatchWorkItem?
+  private var removalRefresh: DispatchWorkItem?
+  private var periodicRefresh: DispatchSourceTimer?
 
   init(type: String = "_oriel._udp.") {
     self.type = type
     super.init()
+  }
+
+  deinit {
+    periodicRefresh?.cancel()
+    refreshCleanup?.cancel()
+    removalRefresh?.cancel()
   }
 
   func start(name: String, port: UInt16, certificate: Data) {
@@ -55,12 +63,24 @@ final class Discovery: NSObject, ObservableObject, NetServiceDelegate, NetServic
     service.publish()
     browser.delegate = self
     browser.searchForServices(ofType: type, inDomain: "local.")
+    // An idle viewer otherwise keeps whatever Bonjour last reported, even
+    // after a peer restarts with a new port or address.
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now() + 10, repeating: 10)
+    timer.setEventHandler { [weak self] in self?.refresh() }
+    timer.resume()
+    periodicRefresh?.cancel()
+    periodicRefresh = timer
   }
 
   func stop() {
     running = false
     refreshCleanup?.cancel()
     refreshCleanup = nil
+    removalRefresh?.cancel()
+    removalRefresh = nil
+    periodicRefresh?.cancel()
+    periodicRefresh = nil
     refreshPending.removeAll()
     refreshGeneration += 1
     browser.stop()
@@ -77,19 +97,35 @@ final class Discovery: NSObject, ObservableObject, NetServiceDelegate, NetServic
   /// Re-runs the Bonjour search so a peer whose port, address or interface
   /// changed can be resolved again. Previous results stay visible until the
   /// new search reports or the grace period expires, avoiding UI flicker.
-  func refresh() {
+  func refresh(force: Bool = false) {
     guard running else { return }
     let now = Date()
-    guard now.timeIntervalSince(lastRefresh) >= 2 else { return }
+    if !force {
+      guard now.timeIntervalSince(lastRefresh) >= 2 else { return }
+    }
     lastRefresh = now
+    removalRefresh?.cancel()
+    removalRefresh = nil
     refreshPending.formUnion(services.keys)
     refreshGeneration += 1
     let generation = refreshGeneration
     browser.stop()
     browser.searchForServices(ofType: type, inDomain: "local.")
+    scheduleCleanup(generation: generation, pass: 1)
+  }
+
+  private func scheduleCleanup(generation: Int, pass: Int) {
     refreshCleanup?.cancel()
     let cleanup = DispatchWorkItem { [weak self] in
       guard let self, generation == self.refreshGeneration else { return }
+      if pass == 1 && !self.refreshPending.isEmpty {
+        // Give slow mDNS responses a second search before forgetting
+        // devices that were healthy a moment ago.
+        self.browser.stop()
+        self.browser.searchForServices(ofType: self.type, inDomain: "local.")
+        self.scheduleCleanup(generation: generation, pass: 2)
+        return
+      }
       for name in self.refreshPending {
         self.services.removeValue(forKey: name)?.stopMonitoring()
         self.resolvedAt.removeValue(forKey: name)
@@ -106,6 +142,7 @@ final class Discovery: NSObject, ObservableObject, NetServiceDelegate, NetServic
   ) {
     refreshPending.remove(service.name)
     if let previous = services[service.name], previous !== service {
+      previous.delegate = nil
       previous.stopMonitoring()
       previous.stop()
     }
@@ -121,20 +158,33 @@ final class Discovery: NSObject, ObservableObject, NetServiceDelegate, NetServic
     services.removeValue(forKey: service.name)?.stopMonitoring()
     resolvedAt.removeValue(forKey: service.name)
     rebuild()
+    guard running else { return }
+    // NetServiceBrowser hands didRemove a different object than the resolved
+    // service, so a late removal for a replaced same-name instance cannot be
+    // told apart by identity. Re-search shortly after: if the service is still
+    // advertised it is discovered again, and if it is gone the search simply
+    // finds nothing.
+    removalRefresh?.cancel()
+    let work = DispatchWorkItem { [weak self] in self?.refresh(force: true) }
+    removalRefresh = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
   }
 
   func netServiceDidResolveAddress(_ sender: NetService) {
+    guard services[sender.name] === sender else { return }
     resolvedAt[sender.name] = Date()
     sender.startMonitoring()
     rebuild()
   }
 
   func netService(_ sender: NetService, didUpdateTXTRecord data: Data) {
+    guard services[sender.name] === sender else { return }
     resolvedAt[sender.name] = Date()
     rebuild()
   }
 
   func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+    guard services[sender.name] === sender else { return }
     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak sender] in
       guard let sender, self?.services[sender.name] === sender else { return }
       sender.resolve(withTimeout: 8)

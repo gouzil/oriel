@@ -49,9 +49,15 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   var onRetryReconnect: (() -> Void)?
   var onEndReconnect: (() -> Void)?
 
+  #if ORIEL_TESTING
+  /// Keeps headless checks from ordering windows or activating the app.
+  static var suppressPresentation = false
+  #endif
+
   var isFocused: Bool {
     #if ORIEL_TESTING
     if let focusedOverrideForTesting { return focusedOverrideForTesting }
+    if Self.suppressPresentation { return false }
     #endif
     return window.isKeyWindow && NSApplication.shared.isActive
   }
@@ -100,6 +106,9 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 
   func show() {
+    #if ORIEL_TESTING
+    if Self.suppressPresentation { return }
+    #endif
     window.center()
     window.makeKeyAndOrderFront(nil)
     NSApplication.shared.activate(ignoringOtherApps: true)
@@ -109,6 +118,9 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 
   func activate() {
+    #if ORIEL_TESTING
+    if Self.suppressPresentation { return }
+    #endif
     window.makeKeyAndOrderFront(nil)
     NSApplication.shared.activate(ignoringOtherApps: true)
     window.makeFirstResponder(surface)
