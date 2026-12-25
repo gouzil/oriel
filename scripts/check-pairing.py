@@ -5,6 +5,7 @@ import contextlib
 import json
 from pathlib import Path
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,13 +14,15 @@ import uuid
 
 
 class Peer:
-    def __init__(self, directory, profile, name, bonjour):
+    def __init__(self, directory, profile, name, bonjour, synthetic=False):
         self.name = name
         self.bonjour = bonjour
         binary = Path(__file__).resolve().parents[1] / "build/access-checks"
         args = [binary, directory / profile, name]
         if bonjour:
             args.append("--bonjour")
+        if synthetic:
+            args.append("--synthetic-video")
         self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             self.identity = self.read()
@@ -127,6 +130,7 @@ def run(directory, bonjour):
                 viewer_status["phase"] == "viewing"
                 and source_status["phase"] == "hosting"
                 and viewer_status["connections"] > before["connections"]
+                and viewer_status["inventoryReady"]
             ):
                 break
             time.sleep(0.05)
@@ -137,6 +141,54 @@ def run(directory, bonjour):
             )
         assert viewer_status["windows"] == [] and source_status["windows"] == []
         print("PASS  dropped control link reconnects with a fresh verified session", flush=True)
+
+        if bonjour:
+            # Restart the source with the same identity on a new random port.
+            # The viewer must refresh discovery instead of redialling the old
+            # endpoint forever. Hold the old port so the restart must change it.
+            before = viewer.command("status")["connections"]
+            old_port = source.identity["port"]
+            # Kill the source without a goodbye so the old Bonjour record stays
+            # cached; discovery must refresh and re-resolve the new endpoint.
+            source.process.kill()
+            source.process.wait(timeout=5)
+            hold = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            try:
+                hold.bind(("::", old_port))
+            except OSError:
+                hold.close()
+                hold = None
+            try:
+                restarted = stack.enter_context(Peer(directory, "source", host_name, bonjour))
+            finally:
+                if hold is not None:
+                    hold.close()
+            new_port = restarted.identity["port"]
+            assert new_port != old_port, f"restarted source reused port {old_port}"
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                viewer_status = viewer.command("status")
+                source_status = restarted.command("status")
+                if (
+                    viewer_status["phase"] == "viewing"
+                    and source_status["phase"] == "hosting"
+                    and viewer_status["connections"] > before
+                    and viewer_status["inventoryReady"]
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(
+                    f"viewer did not reconnect to a restarted source: "
+                    f"viewer={viewer_status} source={source_status} "
+                    f"old_port={old_port} new_port={new_port}"
+                )
+            assert viewer_status["endpoints"].split(" → ")[-1].endswith(f":{new_port}"), (
+                f"viewer reconnected to a different endpoint: {viewer_status['endpoints']} "
+                f"(new port {new_port})"
+            )
+            print("PASS  restarted source on a new port is found again", flush=True)
+            source = restarted
 
         source.command("permissions", recording=True, ax=False)
         source.wait(localWindows=["A", "B"])
@@ -240,6 +292,74 @@ def run(directory, bonjour):
         viewer.wait(phase="idle", peers=0, windows=[], preview=False)
         source.wait(phase="idle", reads=0)
         print("PASS  offline revocation refuses a formerly pinned viewer", flush=True)
+
+    # Watch a granted window before the link drops (or the source restarts) and
+    # make sure reconnect restores the same viewer window.
+    with contextlib.ExitStack() as stack:
+        source = stack.enter_context(
+            Peer(directory, "watch-source", host_name, bonjour, synthetic=True))
+        viewer = stack.enter_context(Peer(directory, "watch-viewer", client_name, bonjour))
+        compare(source, viewer)
+        viewer.command("match")
+        source.wait(phase="canApprove")
+        source.command("approve")
+        source.wait(phase="hosting", peers=1)
+        source.command("permissions", recording=True, ax=False)
+        source.wait(localWindows=["A", "B"])
+        viewer.wait(phase="viewing", recording=True)
+        source.command("allowView", enabled=True)
+        viewer.wait(windows=["Shared fixture"])
+        viewer.command("watch", id="A")
+        viewer.wait(watching=1)
+        before = viewer.command("status")["connections"]
+        if bonjour:
+            old_port = source.identity["port"]
+            source.process.kill()
+            source.process.wait(timeout=5)
+            hold = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            try:
+                hold.bind(("::", old_port))
+            except OSError:
+                hold.close()
+                hold = None
+            try:
+                source = stack.enter_context(
+                    Peer(directory, "watch-source", host_name, bonjour, synthetic=True))
+            finally:
+                if hold is not None:
+                    hold.close()
+            source.command("permissions", recording=True, ax=False)
+            # Drop the old link so the viewer starts reconnecting right away
+            # instead of waiting for the QUIC idle timeout.
+            viewer.command("drop")
+        else:
+            viewer.command("drop")
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            viewer_status = viewer.command("status")
+            source_status = source.command("status")
+            if (
+                viewer_status["phase"] == "viewing"
+                and source_status["phase"] == "hosting"
+                and viewer_status["connections"] > before
+                and viewer_status["inventoryReady"]
+                and viewer_status["windows"] == ["Shared fixture"]
+                and viewer_status["watching"] == 1
+                and viewer_status["notice"] == ""
+                and viewer_status["viewerProblem"] == ""
+            ):
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(
+                f"viewer did not restore the watched window: "
+                f"viewer={viewer_status} source={source_status}"
+            )
+        print(
+            "PASS  watched window is restored after reconnect"
+            + (" and source restart" if bonjour else ""),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

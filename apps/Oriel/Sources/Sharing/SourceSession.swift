@@ -49,6 +49,9 @@ final class SourceSession: ObservableObject {
   private var active = true
   private var recordingEpoch = 0
   private var inventoryReady = false
+  private var enumerationFailures = 0
+  private var inventoryWaitStarted = ContinuousClock.now
+  private var lastInventoryHeartbeat = ContinuousClock.now
   private let videoLink = UUID()
   private var videoScope = ScopedVideoState(concurrent: true)
   private var videos: [UInt64: ActiveVideo] = [:]
@@ -73,12 +76,26 @@ final class SourceSession: ObservableObject {
 
   func start() throws {
     videoScope.replaceConnection(videoLink)
+    inventoryWaitStarted = .now
+    lastInventoryHeartbeat = .now
     try refreshAccess()
     polling = Task {
       while !Task.isCancelled && active {
         try? await Task.sleep(for: .milliseconds(250))
         guard active else { return }
-        do { try refreshAccess() } catch {
+        // A hung enumeration must not keep a reconnecting viewer waiting
+        // forever once its heartbeats stop being meaningful.
+        if !inventoryReady, ContinuousClock.now - inventoryWaitStarted >= .seconds(20) {
+          inventoryError = "窗口列表读取超时"
+          inventoryReady = true
+        }
+        // While the inventory is still being enumerated, send a periodic
+        // access snapshot so a reconnecting viewer knows the source is alive
+        // and does not restart the handshake on its 8 s access timeout.
+        let heartbeat =
+          !inventoryReady && ContinuousClock.now - lastInventoryHeartbeat >= .seconds(1)
+        if heartbeat { lastInventoryHeartbeat = .now }
+        do { try refreshAccess(force: heartbeat) } catch {
           failed(error)
           return
         }
@@ -94,13 +111,22 @@ final class SourceSession: ObservableObject {
             if epoch == recordingEpoch {
               if windows != current { windows = current }
               inventoryError = nil
+              enumerationFailures = 0
               inventoryReady = true
             }
           } catch {
             guard active else { return }
-            windows = []
+            // A transient enumeration failure is not an empty inventory.
+            // Keep the previous window list and keep inventoryReady false
+            // briefly so a reconnecting viewer waits for a real snapshot.
+            // Do not hold it false forever: older viewers wait indefinitely
+            // and a reconnect would restart enumeration in a loop. After a
+            // short grace period report the last known list instead.
             inventoryError = error.localizedDescription
-            inventoryReady = true
+            enumerationFailures += 1
+            if enumerationFailures >= 5 {
+              inventoryReady = true
+            }
           }
           do { try refreshAccess() } catch {
             failed(error)
@@ -148,7 +174,7 @@ final class SourceSession: ObservableObject {
     activeVideoCount = 0
   }
 
-  private func refreshAccess() throws {
+  private func refreshAccess(force: Bool = false) throws {
     guard active, let peer = store.saved.peers[pin], peer.approvedViewer else {
       throw SharingError.unavailable
     }
@@ -182,8 +208,9 @@ final class SourceSession: ObservableObject {
     syncVideoSummary()
     var next = AccessSnapshot(
       permissions: permissions, windows: shares, revision: access?.revision ?? 0,
-      inventoryReady: inventoryReady)
-    guard next != access else { return }
+      inventoryReady: inventoryReady, inventoryError: inventoryError)
+    let changed = next != access
+    if !changed && !(force && !inventoryReady) { return }
     next.revision += 1
     try channel.send(.access, next)
     access = next
@@ -383,6 +410,9 @@ final class SourceSession: ObservableObject {
   func stopSharing() { stopAllVideos(notifyPeer: true) }
 
   #if ORIEL_TESTING
+  /// Accepts a scoped video request without ScreenCaptureKit or real frames.
+  var acceptsSyntheticVideo = false
+
   func activateControlForTesting(_ request: ScopedVideoRequest) {
     let video = ActiveVideo(request)
     videos[request.stream] = video
@@ -422,6 +452,19 @@ final class SourceSession: ObservableObject {
         message: "stream 已使用或窗口授权已变化"))
       return
     }
+    #if ORIEL_TESTING
+    if acceptsSyntheticVideo {
+      videoProblem = nil
+      let video = ActiveVideo(request)
+      videos[request.stream] = video
+      syncVideoSummary()
+      applyStreamQuality()
+      try channel.send(.videoStarted, ScopedVideoStatus(
+        id: request.id, stream: request.stream, ok: true, message: ""))
+      _ = videoScope.markReady(connection: videoLink, stream: request.stream)
+      return
+    }
+    #endif
     videoProblem = nil
     let video = ActiveVideo(request)
     videos[request.stream] = video

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import ScreenCaptureKit
 import Security
@@ -42,6 +43,25 @@ private final class FixtureVideoWindows: WindowSource {
     captureWindows.append(id)
     throw SharingError.unavailable
   }
+}
+
+// A source whose window inventory is slow or keeps failing, used to verify
+// inventory liveness snapshots and the bounded enumeration grace period.
+@MainActor
+private final class FixtureStallingWindows: WindowSource {
+  var permissions = Permissions(recording: true, accessibility: false)
+  var delay: Duration = .zero
+  var failuresBeforeSuccess = 0
+  private(set) var enumerations = 0
+
+  func windows() async throws -> [WindowEntry] {
+    enumerations += 1
+    if delay != .zero { try await Task.sleep(for: delay) }
+    if enumerations <= failuresBeforeSuccess { throw SharingError.unavailable }
+    return [.init(id: "A", title: "Stalled fixture")]
+  }
+
+  func preview(_ id: String) async throws -> Data { Data("Synthetic \(id)".utf8) }
 }
 
 @MainActor
@@ -139,6 +159,9 @@ private enum AccessChecks {
 
   @MainActor static func main() async throws {
     let args = CommandLine.arguments
+    #if ORIEL_TESTING
+    ViewerWindow.suppressPresentation = true
+    #endif
     if args.dropFirst() == ["--check-nearby-labels"] {
       checkNearbyLabels()
       return
@@ -169,6 +192,14 @@ private enum AccessChecks {
     }
     if args.dropFirst() == ["--check-reconnect-backoff"] {
       checkReconnectBackoff()
+      return
+    }
+    if args.dropFirst() == ["--check-dial-addresses"] {
+      try await checkDialAddresses()
+      return
+    }
+    if args.dropFirst() == ["--check-source-inventory"] {
+      try await checkSourceInventory()
       return
     }
     if args.dropFirst() == ["--check-video-stream-quota"] {
@@ -211,7 +242,14 @@ private enum AccessChecks {
     let model = SharingModel(name: args[2], store: store, windows: source)
     probe.model = model
     let bonjour = args.contains("--bonjour")
+    if args.contains("--synthetic-video") { model.syntheticVideoForTesting = true }
     let discovery = Discovery(type: "_oriel-check._udp.")
+    model.peerResolver = { [weak discovery] pin in
+      discovery?.machines.first { $0.id == pin }
+    }
+    model.refreshPeer = { [weak discovery] _ in
+      discovery?.refresh()
+    }
     try await model.start(address: bonjour ? "[::]:0" : "[::1]:0")
     let port = model.transport!.port
     let cert = store.saved.identity.certificate
@@ -237,6 +275,11 @@ private enum AccessChecks {
             "control": access?.windows.filter(\.control).map(\.id) ?? [],
             "operation": model.operationResult?.rawValue ?? "",
             "connections": model.connectionCount,
+            "accessRevision": access?.revision ?? 0,
+            "inventoryReady": access?.inventoryReady ?? false,
+            "watching": model.watchedCount,
+            "watchingTitle": model.watchingTitle ?? "",
+            "viewerProblem": model.viewerProblem ?? "",
             "retiredBeforeSave": probe.checked,
             "nearby": discovery.machines.map(\.name), "discoveryError": discovery.problem ?? "",
           ]
@@ -252,10 +295,12 @@ private enum AccessChecks {
             else { throw SharingError.unreachable }
             mac = found
           } else {
+            let addresses = command["addresses"] as? [String]
+              ?? [command["address"] as! String]
             mac = try DiscoveredMac(
               name: command["name"] as! String,
               certificate: Data(base64Encoded: command["cert"] as! String)!,
-              addresses: [command["address"] as! String])
+              addresses: addresses)
           }
           model.connect(mac)
         case "match": model.confirmCode()
@@ -287,6 +332,8 @@ private enum AccessChecks {
           return
         case "drop":
           model.dropLinkForTesting()
+        case "watch":
+          model.watch(window: id)
         default: throw SharingError.invalidMessage
         }
         try reply(["ok": true])
@@ -1046,6 +1093,144 @@ private enum AccessChecks {
     backoff.reset()
     precondition(backoff.next() == 250)
     print("PASS  reconnect backoff grows to five seconds and resets after a stable session")
+  }
+
+  @MainActor private static func checkDialAddresses() async throws {
+    let sourceStore = try DeviceStore(data: nil) { _ in }
+    let viewerStore = try DeviceStore(data: nil) { _ in }
+    let listener = try await LocalTransport(
+      identity: sourceStore.saved.identity, address: "[::1]:0")
+    defer { listener.stop() }
+    let dialer = try await LocalTransport(identity: viewerStore.saved.identity, address: "[::1]:0")
+    defer { dialer.stop() }
+    // A bound UDP socket on loopback that never answers is a deterministic
+    // black hole: serial dialling waits the full 5 s handshake timeout here,
+    // while a staggered dial reaches the listener on the next candidate.
+    let blackhole = socket(AF_INET6, SOCK_DGRAM, 0)
+    precondition(blackhole >= 0)
+    defer { close(blackhole) }
+    var bindAddress = sockaddr_in6()
+    bindAddress.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+    bindAddress.sin6_family = sa_family_t(AF_INET6)
+    bindAddress.sin6_addr = in6addr_loopback
+    bindAddress.sin6_port = 0
+    let bound = withUnsafePointer(to: &bindAddress) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+        bind(blackhole, address, socklen_t(MemoryLayout<sockaddr_in6>.size))
+      }
+    }
+    precondition(bound == 0)
+    var local = sockaddr_in6()
+    var length = socklen_t(MemoryLayout<sockaddr_in6>.size)
+    let named = withUnsafeMutablePointer(to: &local) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+        getsockname(blackhole, address, &length)
+      }
+    }
+    precondition(named == 0)
+    let deadPort = UInt16(bigEndian: local.sin6_port)
+    let target = try DiscoveredMac(
+      name: "Synthetic multi-address source",
+      certificate: sourceStore.saved.identity.certificate,
+      addresses: [
+        "[::1]:\(deadPort)",
+        "[::1]:\(listener.port)",
+      ])
+    async let accepted = listener.accept()
+    let started = ContinuousClock.now
+    let viewer = try await dialer.connect(to: target)
+    defer { viewer.close() }
+    let elapsed = ContinuousClock.now - started
+    precondition(elapsed < .seconds(2), "dial waited for unreachable addresses: \(elapsed)")
+    try viewer.send(
+      .hello, Hello(name: "Synthetic viewer", purpose: .resume, features: .supported))
+    let source = try await accepted
+    defer { source.close() }
+    let (hello, _) = try await source.receive()
+    precondition(hello == MessageKind.hello.rawValue)
+    print("PASS  dial races unreachable addresses and returns the reachable session")
+  }
+
+  @MainActor private static func checkSourceInventory() async throws {
+    let sourceStore = try DeviceStore(data: nil) { _ in }
+    let viewerStore = try DeviceStore(data: nil) { _ in }
+    let listener = try await LocalTransport(
+      identity: sourceStore.saved.identity, address: "[::1]:0")
+    defer { listener.stop() }
+    let dialer = try await LocalTransport(identity: viewerStore.saved.identity, address: "[::1]:0")
+    defer { dialer.stop() }
+    let target = try DiscoveredMac(
+      name: "Synthetic inventory source",
+      certificate: sourceStore.saved.identity.certificate,
+      addresses: ["[::1]:\(listener.port)"])
+    async let accepted = listener.accept()
+    let viewer = try await dialer.connect(to: target)
+    defer { viewer.close() }
+    try viewer.send(
+      .hello, Hello(name: "Synthetic viewer", purpose: .resume, features: .supported))
+    let source = try await accepted
+    defer { source.close() }
+    let (hello, _) = try await source.receive()
+    precondition(hello == MessageKind.hello.rawValue)
+    try sourceStore.update {
+      $0[source.peerPin] = PeerTrust(
+        name: "Synthetic viewer", approvedViewer: true, allowedWindows: ["A"])
+    }
+    let decoder = JSONDecoder()
+    func nextSnapshot() async throws -> AccessSnapshot {
+      let (raw, body) = try await viewer.receive()
+      precondition(raw == MessageKind.access.rawValue)
+      return try decoder.decode(AccessSnapshot.self, from: body)
+    }
+
+    // A slow enumeration must send liveness snapshots with rising revisions
+    // while inventoryReady stays false, then a ready snapshot.
+    let slow = FixtureStallingWindows()
+    slow.delay = .milliseconds(2200)
+    let slowSession = SourceSession(
+      channel: source, features: .supported, store: sourceStore, source: slow
+    ) { error in preconditionFailure("Unexpected slow inventory failure: \(error)") }
+    defer { slowSession.stop() }
+    try slowSession.start()
+    let initial = try await nextSnapshot()
+    precondition(initial.inventoryReady == false && initial.windows.isEmpty)
+    var sawHeartbeat = false
+    var previous = initial
+    while true {
+      let next = try await nextSnapshot()
+      precondition(next.revision > previous.revision)
+      previous = next
+      if next.inventoryReady == true {
+        precondition(next.windows.map(\.window.id) == ["A"])
+        break
+      }
+      precondition(next.inventoryReady == false)
+      sawHeartbeat = true
+    }
+    precondition(sawHeartbeat, "slow enumeration must send liveness snapshots")
+    slowSession.stop()
+
+    // Persistent enumeration failures must not leave inventoryReady false
+    // forever; the last known list is reported ready with the error.
+    let failing = FixtureStallingWindows()
+    failing.failuresBeforeSuccess = 100
+    let failingSession = SourceSession(
+      channel: source, features: .supported, store: sourceStore, source: failing
+    ) { error in preconditionFailure("Unexpected failing inventory failure: \(error)") }
+    defer { failingSession.stop() }
+    let started = ContinuousClock.now
+    try failingSession.start()
+    while true {
+      let next = try await nextSnapshot()
+      if next.inventoryReady == true {
+        precondition(next.inventoryError?.isEmpty == false,
+                     "persistent enumeration failure must surface its error")
+        break
+      }
+    }
+    precondition(failing.enumerations >= 5)
+    precondition(ContinuousClock.now - started < .seconds(8))
+    print("PASS  source inventory heartbeats extend reconnect wait and failures settle")
   }
 
   private static func checkVideoStreamQuota() {

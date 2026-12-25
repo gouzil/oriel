@@ -19,15 +19,15 @@
 | ORIE-7 | 实现可预览的窗口选择器 | done | [#2](https://github.com/gouzil/oriel/pull/2) | 原生 Apps / Recent 选择器、来源分组、搜索、历史与隐私过滤。 | 无 |
 | ORIE-8 | 在选择器 PR 中展示 Apps 和 Recent 截图 | done | [#2](https://github.com/gouzil/oriel/pull/2) | 两张实际渲染截图已内嵌。 | 无 |
 | ORIE-4 | 选择器与单窗口画面 | in progress | [#4](https://github.com/gouzil/oriel/pull/4)、[#10](https://github.com/gouzil/oriel/pull/10)、[#11](https://github.com/gouzil/oriel/pull/11)、[#12](https://github.com/gouzil/oriel/pull/12) | 单窗口 ScreenCaptureKit → HEVC → QUIC datagram → VideoToolbox 链路、隔离来宾 A/B 授权验收、解码恢复、队列检查与 1080p 编码基准已合并；自动档按共享窗口拥有者是否在前台选择档位。 | 两台物理 Mac 的 15/30/60/自动档 3×60 秒矩阵、可见画面与截图；逐帧复制/分配与队列剖析；完整 ORIE-4 验收。 |
-| ORIE-5 | 窗口控制与断线恢复 | in progress | — | 输入/改窗协议、AX/CGEvent 投递、焦点与授权门禁、只读降级、250 ms–5 s 退避重连、旧队列清理和合成回环检查已实现。 | 物理双机 Safari 正例与反例、TCC 撤权、遮挡/Space 录像、断网恢复和输入到回显 p95 验收。 |
+| ORIE-5 | 窗口控制与断线恢复 | in progress | — | 输入/改窗协议、AX/CGEvent 投递、焦点与授权门禁、只读降级、250 ms–5 s 退避重连、旧队列清理、按公钥指纹重新解析 Bonjour 与错峰并发拨号、合成回环检查已实现。 | 物理双机 Safari 正例与反例、TCC 撤权、遮挡/Space 录像、断网恢复和输入到回显 p95 验收。 |
 | ORIE-6 | 多窗口与弱网优化 | in progress | [#17](https://github.com/gouzil/oriel/pull/17)、[#18](https://github.com/gouzil/oriel/pull/18)、[#19](https://github.com/gouzil/oriel/pull/19) | 源/接收端按 stream 独立管理画面、控制焦点、统计、重连与编码器；支持多窗口、单分片 XOR FEC、内存分级并发配额、3 路起自动降档与编码器创建失败拒开；回环、单测和 1–16 路预创建扫描通过。 | 1/2/5/10 路物理双机并发与前后台档位、0/1/5% 丢包、100→10 Mbps 阶跃与 FEC 开关对比；端到端弱网调优。 |
 
 ## 已完成的基础验证
 
-- Rust 核心锁定依赖测试 13/13，包含多流回环、发送端任意单分片丢失 FEC 恢复、双缺失不可恢复边界，以及 0/1/5% 确定性分片丢失的 FEC 开关对照。
-- 配对回环与 Bonjour 各 8 项检查通过。
+- Rust 核心锁定依赖测试 15/15，包含多流回环、发送端任意单分片丢失 FEC 恢复、双缺失不可恢复边界，以及 0/1/5% 确定性分片丢失的 FEC 开关对照。
+- 配对回环 10 项与 Bonjour 11 项（含源机换端口重启后的重连、无 goodbye 重启与观看窗口恢复）检查通过。
 - 接收端解码状态机 9/9，包括真实 HEVC 解码对照。
-- 选择器、指标口径、画质队列、源/接收 scope 状态检查通过。
+- 选择器、指标口径、画质队列、源/接收 scope 状态与源机窗口清单存活检查通过。
 - 多窗口回环、FEC 单分片恢复、旧对端兼容、并发配额/降档检查通过；M4 1–16 路 640×360 预创建扫描和 1/2/5/10 路 1080p 合成编码阶梯全部按计划交付。
 - 1080p 合成编码器 60 fps 与 1 fps 各 30 分钟长稳通过。
 - 根目录使用说明与截图见根目录 `README.md`；画质证据见 `docs/oriel-quality-validation.md`。
@@ -58,6 +58,8 @@ build/source-scope-checks
 build/viewer-scope-checks
 build/access-checks --check-window-control-loopback
 build/access-checks --check-reconnect-backoff
+build/access-checks --check-dial-addresses
+build/access-checks --check-source-inventory
 build/access-checks --check-scoped-video-schema
 build/access-checks --check-scoped-video-compatibility
 build/access-checks --check-video-loopback

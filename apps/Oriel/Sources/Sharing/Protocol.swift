@@ -117,6 +117,7 @@ struct AccessSnapshot: Codable, Equatable {
   let windows: [SharedWindow]
   var revision: UInt64
   var inventoryReady: Bool? = nil
+  var inventoryError: String? = nil
 
   // Older sources can include password managers in their granted-window list.
   var viewableWindows: [SharedWindow] {

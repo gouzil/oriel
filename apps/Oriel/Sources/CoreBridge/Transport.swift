@@ -42,14 +42,9 @@ final class LocalTransport {
   }
 
   func connect(to mac: DiscoveredMac) async throws -> ControlChannel {
-    var lastError: Error = SharingError.unreachable
-    for address in mac.addresses {
-      try Task.checkCancellation()
-      do {
-        return ControlChannel(try await node.dial(address: address, certificate: mac.certificate))
-      } catch { lastError = error }
-    }
-    throw lastError
+    guard !mac.addresses.isEmpty else { throw SharingError.unreachable }
+    return ControlChannel(
+      try await node.dialAny(addresses: mac.addresses, certificate: mac.certificate))
   }
 
   func stop() { node.stop() }

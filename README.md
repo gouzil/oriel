@@ -79,6 +79,8 @@ build/viewer-scope-checks
 build/access-checks --check-window-control-loopback
 build/access-checks --check-window-control-unavailable
 build/access-checks --check-reconnect-backoff
+build/access-checks --check-dial-addresses
+build/access-checks --check-source-inventory
 build/access-checks --check-capture-geometry
 build/access-checks --check-viewer-layout
 build/access-checks --check-ax-window-match
