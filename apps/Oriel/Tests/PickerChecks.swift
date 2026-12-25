@@ -1,12 +1,42 @@
+import AppKit
 import Foundation
 
 @main
 private enum PickerChecks {
-  static func main() throws {
+  @MainActor static func main() throws {
     checkExample()
     checkSameName()
     try checkPrivacy()
-    print("PASS  picker selection, source identity, recent history and privacy")
+    checkIcons()
+    print("PASS  picker selection, source identity, recent history, privacy and app icons")
+  }
+
+  @MainActor private static func checkIcons() {
+    let missing = WindowEntry(
+      id: "missing", title: "未安装应用 · 文档", bundleID: "com.oriel.not-installed")
+    precondition(ApplicationIcon.image(for: missing) === ApplicationIcon.placeholderImage)
+    let legacy = WindowEntry(id: "legacy", title: "预览 · 旧版窗口")
+    precondition(ApplicationIcon.image(for: legacy) === ApplicationIcon.placeholderImage)
+    let preview = WindowEntry(
+      id: "preview", title: "预览 · 版式校样.pdf", applicationName: "预览",
+      bundleID: "com.apple.Preview")
+    let icon = ApplicationIcon.image(for: preview)
+    precondition(icon !== ApplicationIcon.placeholderImage)
+    precondition(icon === ApplicationIcon.image(for: preview))
+    precondition(
+      ApplicationIcon.image(
+        for: WindowEntry(id: "x", title: "预览", bundleID: "  com.apple.Preview  ")) === icon)
+    let note = PickerExample().catalog.sources.first { $0.origin.name == "Air Mac" }?
+      .windows.first?.entry
+    precondition(note?.bundleID == "com.apple.Notes")
+    let notesIcon = ApplicationIcon.image(
+      for: WindowEntry(id: "note", title: "访谈提纲", applicationName: "备忘录", bundleID: "com.apple.Notes"))
+    precondition(notesIcon !== ApplicationIcon.placeholderImage && notesIcon !== icon)
+    for bundleID in ["", "   "] {
+      precondition(
+        ApplicationIcon.image(for: WindowEntry(id: "blank", title: "空白", bundleID: bundleID))
+          === ApplicationIcon.placeholderImage)
+    }
   }
 
   private static func checkExample() {

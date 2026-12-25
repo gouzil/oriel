@@ -65,7 +65,8 @@ struct LiveWindowPicker: View {
                 let image = NSImage(data: preview.image)
       {
         Divider()
-        HStack {
+        HStack(spacing: 8) {
+          ApplicationIconView(entry: selected.entry, size: 22)
           Text(selected.entry.windowTitle).lineLimit(1)
           Spacer()
           Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 110, maxHeight: 72)

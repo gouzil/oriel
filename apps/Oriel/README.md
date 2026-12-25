@@ -13,7 +13,7 @@ open build/Oriel.app
 
 ## 窗口选择器
 
-接收机已连接源机、源机已允许查看窗口时，点菜单栏的 Oriel 图标，再点 Apps 中的窗口行。面板会显示所选窗口，并在双方支持时请求该窗口的静态预览。配对和逐窗审批入口在面板底部的「局域网设备」。
+接收机已连接源机、源机已允许查看窗口时，点菜单栏的 Oriel 图标，再点 Apps 中的窗口行。列表按来源 Mac 分组，每行显示窗口所属应用的图标，来源 Mac 用分组标题的颜色标记区分；本机未安装对应应用或旧版本未提供 bundle ID 时使用系统通用应用图标。面板会显示所选窗口，并在双方支持时请求该窗口的静态预览。配对和逐窗审批入口在面板底部的「局域网设备」。
 
 在单台 Mac 上评审选择器可从仓库根目录运行以下命令。独立的「Oriel 开发预览」只需要带 macOS SDK 的 Xcode Command Line Tools，所有数据来自内存中的示例目录。
 
@@ -23,14 +23,14 @@ scripts/preview-picker.sh
 
 也可以运行 `scripts/preview-picker.sh --build`，在 Finder 中打开 `build/picker/OrielPickerPreview.app`。应用按本机架构构建，使用独立的应用标识。
 
-在 Studio Mac 下点「版式校样.pdf」，切换到 Recent，确认第一行和底部的选择都是这份文件。点 Air Mac 的「访谈提纲」可以切换来源。历史窗口关闭或观看许可失效时，Recent 只给出重新选择的提示，点「返回 Apps」即可重新浏览。历史只在本次运行内保存，条目只记录设备指纹和窗口 ID。
+在 Studio Mac 下点「版式校样.pdf」，切换到 Recent，确认第一行和底部的选择都是这份文件。点 Air Mac 的「访谈提纲」可以切换来源。两行应分别显示「预览」和「备忘录」的应用图标。历史窗口关闭或观看许可失效时，Recent 只给出重新选择的提示，点「返回 Apps」即可重新浏览。历史只在本次运行内保存，条目只记录设备指纹和窗口 ID。
 
 ```bash
 scripts/preview-picker.sh --test
 scripts/preview-picker.sh --render build/picker-images
 ```
 
-`--render` 从一个离屏原生窗口导出 Apps 和 Recent 两张 PNG。示例独立编译，正式应用从当前 UniFFI 会话的 `AccessSnapshot` 构建 `WindowCatalog`。
+`--render` 从一个离屏原生窗口以浅色外观导出 Apps 和 Recent 两张 PNG，便于在不同系统外观下重复生成同一组效果图。示例独立编译，正式应用从当前 UniFFI 会话的 `AccessSnapshot` 构建 `WindowCatalog`。
 
 ## 连续画面与多窗口
 
