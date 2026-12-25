@@ -52,6 +52,79 @@ enum AXWindowMatcher {
   }
 }
 
+/// Roles whose primary activation is AXPress. Text fields, web areas and
+/// static content still use a routed pointer click so the caret and selection
+/// land at the clicked position instead of being activated at the end.
+enum AXPressPolicy {
+  private static let pressableRoles: Set<String> = [
+    kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole,
+    kAXMenuButtonRole, kAXMenuItemRole, kAXMenuBarItemRole, kAXDisclosureTriangleRole,
+    "AXLink", "AXSwitch",
+  ]
+
+  static func isPressable(_ role: String?) -> Bool {
+    guard let role else { return false }
+    return pressableRoles.contains(role)
+  }
+}
+
+/// Builds pointer events that name their target window. `CGEvent.postToPid`
+/// bypasses WindowServer routing, so a plain event arrives without a window
+/// number and AppKit discards it. NSEvent carries the window number for mouse
+/// events (and WebKit accepts synthesized events on an inactive window); scroll
+/// events are built directly and set the same CGEvent field.
+nonisolated enum RoutedPointerEvents {
+  /// CGEvent field 51 is the window number that `NSEvent(cgEvent:)` exposes as
+  /// `windowNumber`; CoreGraphics has no public `CGEventField` case for it.
+  static let windowNumberField = CGEventField(rawValue: 51)!
+
+  static func mouse(
+    _ type: NSEvent.EventType, at point: CGPoint, window: CGWindowID,
+    clickCount: Int, pressure: Float
+  ) -> CGEvent? {
+    // NSEvent screen coordinates start at the primary display's bottom-left,
+    // while AX, CGWindowList and CGEvent use top-left global coordinates.
+    // The target belongs to another process, so AppKit cannot resolve its
+    // frame and keeps `location` as screen coordinates (a same-process window
+    // number would make NSEvent treat `location` as window-local).
+    let primaryHeight =
+      NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+    let location = NSPoint(x: point.x, y: primaryHeight - point.y)
+    guard
+      let event = NSEvent.mouseEvent(
+        with: type, location: location, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: Int(window), context: nil, eventNumber: 0,
+        clickCount: clickCount, pressure: pressure),
+      let cg = event.cgEvent
+    else { return nil }
+    setWindow(cg, window)
+    cg.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window))
+    cg.setIntegerValueField(
+      .mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window))
+    return cg
+  }
+
+  static func scroll(
+    _ action: WindowControlAction, at point: CGPoint, window: CGWindowID
+  ) -> CGEvent? {
+    guard let source = CGEventSource(stateID: .privateState),
+      let event = CGEvent(
+        scrollWheelEvent2Source: source, units: .line, wheelCount: 1,
+        wheel1: action == .scrollUp ? 2 : -2, wheel2: 0, wheel3: 0)
+    else { return nil }
+    event.location = point
+    // Scroll events accept the window number field but ignore the mouse
+    // window-under-pointer fields, so field 51 is the routing value here.
+    setWindow(event, window)
+    return event
+  }
+
+  static func setWindow(_ event: CGEvent, _ window: CGWindowID) {
+    event.setIntegerValueField(windowNumberField, value: Int64(window))
+  }
+}
+
 private typealias AXWindowIDFunction = @convention(c) (
   AXUIElement, UnsafeMutablePointer<CGWindowID>
 ) -> AXError
@@ -310,7 +383,7 @@ final class MacWindows: WindowSource {
     }
     guard let key = axElement(target.axApplication, kAXFocusedWindowAttribute),
       CFEqual(key, target.witness) else {
-      return .paused("所选窗口不是源应用的键盘目标")
+      return .paused("源机上的目标窗口未聚焦")
     }
     return .available
   }
@@ -320,14 +393,19 @@ final class MacWindows: WindowSource {
       return result(event, .failed, "点击坐标无效")
     }
     guard topWindow(at: point, matches: target) else {
-      return result(event, .paused, "目标窗口在该位置被遮挡")
+      return result(event, .paused, "源机上的目标窗口被遮挡")
     }
     if let element = element(at: point, in: target), belongs(element, to: target.witness),
+      AXPressPolicy.isPressable(role(element)),
       actionNames(element).contains(kAXPressAction),
       AXUIElementPerformAction(element, kAXPressAction as CFString) == .success {
       return result(event, .applied, "已点击")
     }
-    guard postMouse(.click, at: point, to: target.pid) else {
+    guard
+      postClick(
+        at: point, window: target.window.windowID, clickCount: event.clickCount ?? 1,
+        to: target.pid)
+    else {
       return result(event, .failed, "无法生成点击事件")
     }
     return result(event, .applied, "已点击")
@@ -339,9 +417,9 @@ final class MacWindows: WindowSource {
       return result(event, .failed, "拖动坐标无效")
     }
     guard topWindow(at: start, matches: target), topWindow(at: end, matches: target) else {
-      return result(event, .paused, "目标窗口在该位置被遮挡")
+      return result(event, .paused, "源机上的目标窗口被遮挡")
     }
-    guard postDrag(from: start, to: end, pid: target.pid) else {
+    guard postDrag(from: start, to: end, window: target.window.windowID, pid: target.pid) else {
       return result(event, .failed, "无法生成拖动事件")
     }
     return result(event, .applied, "已拖动")
@@ -352,12 +430,15 @@ final class MacWindows: WindowSource {
       return result(event, .failed, "滚动坐标无效")
     }
     guard topWindow(at: point, matches: target) else {
-      return result(event, .paused, "目标窗口在该位置被遮挡")
+      return result(event, .paused, "源机上的目标窗口被遮挡")
     }
-    if let delivery = scroll(target.witness, action: event.action) {
+    if let delivery = scroll(target, at: point, action: event.action) {
       return result(event, .applied, delivery)
     }
-    guard postScroll(event.action, at: point, pid: target.pid) else {
+    guard
+      postScroll(
+        event.action, at: point, window: target.window.windowID, pid: target.pid)
+    else {
       return result(event, .failed, "无法生成滚动事件")
     }
     return result(event, .applied, "已滚动")
@@ -447,11 +528,15 @@ final class MacWindows: WindowSource {
     guard let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
       return false
     }
+    let ownPID = getpid()
     for row in rows {
       guard (row[kCGWindowLayer as String] as? Int ?? 0) == 0,
         let dictionary = row[kCGWindowBounds as String] as? NSDictionary,
         let frame = CGRect(dictionaryRepresentation: dictionary),
         frame.contains(point) else { continue }
+      // Oriel's own panel or viewer can overlap the shared window; it is not
+      // another app's occlusion and a routed click still reaches the target.
+      if (row[kCGWindowOwnerPID as String] as? pid_t) == ownPID { continue }
       return (row[kCGWindowNumber as String] as? CGWindowID) == target.window.windowID
         && (row[kCGWindowOwnerPID as String] as? pid_t) == target.pid
     }
@@ -467,7 +552,7 @@ final class MacWindows: WindowSource {
 
   private func belongs(_ element: AXUIElement, to window: AXUIElement) -> Bool {
     var current: AXUIElement? = element
-    for _ in 0..<32 {
+    for _ in 0..<64 {
       guard let value = current else { return false }
       if CFEqual(value, window) { return true }
       current = axElement(value, kAXParentAttribute)
@@ -481,8 +566,14 @@ final class MacWindows: WindowSource {
     return (names as? [String]) ?? []
   }
 
-  private func scroll(_ window: AXUIElement, action: WindowControlAction) -> String? {
-    guard let area = find(window, where: { role($0) == kAXScrollAreaRole }) else { return nil }
+  private func scroll(_ target: ControlTarget, at point: CGPoint, action: WindowControlAction)
+    -> String?
+  {
+    // Scroll the area under the pointer rather than an unrelated sidebar.
+    let area =
+      element(at: point, in: target).flatMap { scrollArea(containing: $0, in: target.witness) }
+      ?? find(target.witness, where: { role($0) == kAXScrollAreaRole })
+    guard let area else { return nil }
     let name = action == .scrollUp ? "AXScrollUpByPage" : "AXScrollDownByPage"
     if actionNames(area).contains(name),
       AXUIElementPerformAction(area, name as CFString) == .success {
@@ -503,6 +594,17 @@ final class MacWindows: WindowSource {
     return action == .scrollUp ? "已向上滚动" : "已向下滚动"
   }
 
+  private func scrollArea(containing element: AXUIElement, in window: AXUIElement) -> AXUIElement? {
+    var current: AXUIElement? = element
+    for _ in 0..<64 {
+      guard let value = current else { return nil }
+      if CFEqual(value, window) { return nil }
+      if role(value) == kAXScrollAreaRole, belongs(value, to: window) { return value }
+      current = axElement(value, kAXParentAttribute)
+    }
+    return nil
+  }
+
   private func find(
     _ element: AXUIElement, depth: Int = 0, where match: (AXUIElement) -> Bool
   ) -> AXUIElement? {
@@ -519,51 +621,52 @@ final class MacWindows: WindowSource {
     attribute(element, kAXRoleAttribute) as? String
   }
 
-  private func postMouse(_ action: WindowControlAction, at point: CGPoint, to pid: pid_t) -> Bool {
-    guard let source = CGEventSource(stateID: .privateState),
-      let down = CGEvent(
-        mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point,
-        mouseButton: .left),
-      let up = CGEvent(
-        mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point,
-        mouseButton: .left)
+  private func postClick(
+    at point: CGPoint, window: CGWindowID, clickCount: Int, to pid: pid_t
+  ) -> Bool {
+    let count = min(3, max(1, clickCount))
+    guard
+      let down = RoutedPointerEvents.mouse(
+        .leftMouseDown, at: point, window: window, clickCount: count, pressure: 1),
+      let up = RoutedPointerEvents.mouse(
+        .leftMouseUp, at: point, window: window, clickCount: count, pressure: 0)
     else { return false }
     down.postToPid(pid)
     up.postToPid(pid)
     return true
   }
 
-  private func postDrag(from start: CGPoint, to end: CGPoint, pid: pid_t) -> Bool {
-    guard let source = CGEventSource(stateID: .privateState),
-      let down = CGEvent(
-        mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start,
-        mouseButton: .left)
+  private func postDrag(
+    from start: CGPoint, to end: CGPoint, window: CGWindowID, pid: pid_t
+  ) -> Bool {
+    guard
+      let down = RoutedPointerEvents.mouse(
+        .leftMouseDown, at: start, window: window, clickCount: 1, pressure: 1),
+      let up = RoutedPointerEvents.mouse(
+        .leftMouseUp, at: end, window: window, clickCount: 1, pressure: 0)
     else { return false }
-    down.postToPid(pid)
+    var events: [CGEvent] = [down]
     for step in 1...8 {
       let progress = CGFloat(step) / 8
       let point = CGPoint(
         x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
-      guard let drag = CGEvent(
-        mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: point,
-        mouseButton: .left) else { return false }
-      drag.postToPid(pid)
+      guard
+        let drag = RoutedPointerEvents.mouse(
+          .leftMouseDragged, at: point, window: window, clickCount: 1, pressure: 1)
+      else { return false }
+      events.append(drag)
     }
-    guard let up = CGEvent(
-      mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: end,
-      mouseButton: .left) else { return false }
-    up.postToPid(pid)
+    events.append(up)
+    for event in events { event.postToPid(pid) }
     return true
   }
 
   private func postScroll(
-    _ action: WindowControlAction, at point: CGPoint, pid: pid_t
+    _ action: WindowControlAction, at point: CGPoint, window: CGWindowID, pid: pid_t
   ) -> Bool {
-    guard let source = CGEventSource(stateID: .privateState),
-      let event = CGEvent(
-        scrollWheelEvent2Source: source, units: .line, wheelCount: 1,
-        wheel1: action == .scrollUp ? 2 : -2, wheel2: 0, wheel3: 0) else { return false }
-    event.location = point
+    guard let event = RoutedPointerEvents.scroll(action, at: point, window: window) else {
+      return false
+    }
     event.postToPid(pid)
     return true
   }

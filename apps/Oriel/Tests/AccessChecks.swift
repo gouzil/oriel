@@ -1,3 +1,5 @@
+import AppKit
+import ApplicationServices
 import Foundation
 import ScreenCaptureKit
 import Security
@@ -47,7 +49,9 @@ private final class FixtureControlWindows: WindowSource {
   var permissions = Permissions(recording: true, accessibility: true)
   private(set) var events: [WindowControlEvent] = []
 
-  func windows() async throws -> [WindowEntry] { [.init(id: "A", title: "Controlled fixture")] }
+  func windows() async throws -> [WindowEntry] {
+    [.init(id: "A", title: "Controlled fixture"), .init(id: "B", title: "Fixture B")]
+  }
   func preview(_ id: String) async throws -> Data { Data("Synthetic \(id)".utf8) }
   func capture(_ id: String) async throws -> SCWindow { throw SharingError.unavailable }
   func prepareControl(_ id: String) async throws {}
@@ -470,7 +474,7 @@ private enum AccessChecks {
     print("PASS  capture pixel size preserves window aspect inside the pixel budget")
   }
 
-  private static func checkViewerVideoLayout() {
+  @MainActor private static func checkViewerVideoLayout() {
     let visible = CGSize(width: 2560, height: 1409)
     func surface(_ content: CGSize) -> CGSize {
       CGSize(width: content.width, height: content.height - ViewerVideoLayout.headerHeight)
@@ -492,6 +496,310 @@ private enum AccessChecks {
     precondition(
       ViewerVideoLayout.contentSize(videoPixels: .zero, backingScale: 2, visibleFrame: visible)
         == .zero)
+    // Logical points drive sizing, so a 2x source window on a 1x viewer stays 1:1.
+    let logical = CGSize(width: 1200, height: 700)
+    let manual = ViewerVideoLayout.result(
+      logicalPoints: logical, requestedScale: 1, fitFraction: ViewerVideoLayout.manualFitFraction,
+      visibleFrame: visible, chromeHeight: 28)
+    precondition(
+      manual.contentSize == CGSize(width: 1200, height: 700 + ViewerVideoLayout.headerHeight))
+    precondition(abs(manual.effectiveScale - 1) < 0.001)
+    let auto = ViewerVideoLayout.result(
+      logicalPoints: logical, requestedScale: 1, fitFraction: ViewerVideoLayout.autoFitFraction,
+      visibleFrame: visible, chromeHeight: 28)
+    precondition(auto.contentSize == manual.contentSize)
+    precondition(abs(auto.effectiveScale - 1) < 0.001)
+    let zoomed = ViewerVideoLayout.result(
+      logicalPoints: logical, requestedScale: 1.5,
+      fitFraction: ViewerVideoLayout.manualFitFraction,
+      visibleFrame: CGSize(width: 1440, height: 900), chromeHeight: 28)
+    precondition(zoomed.contentSize.height <= 900 - 28 + 0.01)
+    precondition(zoomed.effectiveScale > 1 && zoomed.effectiveScale < 1.5)
+    let smallManual = ViewerVideoLayout.result(
+      logicalPoints: CGSize(width: 400, height: 300), requestedScale: 1,
+      fitFraction: ViewerVideoLayout.manualFitFraction, visibleFrame: visible, chromeHeight: 28)
+    precondition(
+      smallManual.contentSize == CGSize(width: 400, height: 300 + ViewerVideoLayout.headerHeight))
+    precondition(ViewerZoom.automatic.requestedScale == 1)
+    precondition(ViewerZoom.custom(1.5).requestedScale == 1.5)
+    precondition(ViewerZoom.automatic.isAutomatic && !ViewerZoom.custom(1).isAutomatic)
+    precondition(
+      ViewerVideoLayout.result(
+        logicalPoints: .zero, requestedScale: 1, fitFraction: 1, visibleFrame: visible,
+        chromeHeight: 0
+      ).contentSize == .zero)
+    // Automatic fit leaves a margin on first presentation; manual 100% uses the full frame.
+    let large = CGSize(width: 2000, height: 1200)
+    let autoClamped = ViewerVideoLayout.result(
+      logicalPoints: large, requestedScale: 1, fitFraction: ViewerVideoLayout.autoFitFraction,
+      visibleFrame: visible, chromeHeight: 28)
+    let manualFull = ViewerVideoLayout.result(
+      logicalPoints: large, requestedScale: 1, fitFraction: ViewerVideoLayout.manualFitFraction,
+      visibleFrame: visible, chromeHeight: 28)
+    precondition(autoClamped.contentSize.height + 28 <= visible.height * 0.86 + 0.01)
+    precondition(manualFull.contentSize.height + 28 <= visible.height + 0.01)
+    precondition(autoClamped.contentSize.height < manualFull.contentSize.height)
+    precondition(autoClamped.effectiveScale < 1 && autoClamped.effectiveScale > 0.9)
+    // Dragging a side edge in manual/read-only mode zooms on that axis.
+    let horizontal = ViewerVideoLayout.aspectLockedFrame(
+      proposed: CGSize(width: 1000, height: 600), current: CGSize(width: 800, height: 600),
+      aspect: 1.5, minWidth: 160, minHeight: 192, chromeHeight: 28)
+    precondition(abs(horizontal.width - 1000) < 0.01)
+    precondition(abs(horizontal.height - (1000 / 1.5 + 28 + 44)) < 0.01)
+    let vertical = ViewerVideoLayout.aspectLockedFrame(
+      proposed: CGSize(width: 800, height: 700), current: CGSize(width: 800, height: 600),
+      aspect: 1.5, minWidth: 160, minHeight: 192, chromeHeight: 28)
+    precondition(abs(vertical.height - 700) < 0.01)
+    precondition(abs(vertical.width - (700 - 28 - 44) * 1.5) < 0.01)
+    let clamped = ViewerVideoLayout.aspectLockedFrame(
+      proposed: CGSize(width: 100, height: 600), current: CGSize(width: 800, height: 600),
+      aspect: 1.5, minWidth: 160, minHeight: 192, chromeHeight: 28)
+    precondition(clamped.height == 192)
+    precondition(abs(clamped.width / (clamped.height - 28 - 44) - 1.5) < 0.001)
+    precondition(clamped.width >= 160)
+    // A minimum width that dominates still grows the height to keep the aspect.
+    let widthDominates = ViewerVideoLayout.aspectLockedFrame(
+      proposed: CGSize(width: 800, height: 200), current: CGSize(width: 800, height: 600),
+      aspect: 1.5, minWidth: 300, minHeight: 192, chromeHeight: 28)
+    precondition(widthDominates.width == 300)
+    precondition(abs(widthDominates.height - (300 / 1.5 + 28 + 44)) < 0.01)
+    // The minimum drag frame and the layout floor agree, so releasing a small
+    // drag does not bounce back up, and the width stays at the header minimum.
+    let roomy = CGSize(width: 5000, height: 5000)
+    for logicalSize in [
+      CGSize(width: 1200, height: 700), CGSize(width: 2560, height: 1440),
+      CGSize(width: 400, height: 900), CGSize(width: 200, height: 150),
+    ] {
+      let chrome: CGFloat = 28
+      let minimum = ViewerVideoLayout.minimumFrameSize(
+        logicalPoints: logicalSize, visibleFrame: roomy, chromeHeight: chrome)
+      precondition(minimum.width >= ViewerVideoLayout.minimumSurfaceSize.width - 0.001)
+      let minSurface = CGSize(
+        width: minimum.width,
+        height: minimum.height - chrome - ViewerVideoLayout.headerHeight)
+      precondition(minSurface.height >= ViewerVideoLayout.minimumSurfaceSize.height - 0.001)
+      precondition(
+        abs(minSurface.width / minSurface.height - logicalSize.width / logicalSize.height) < 0.001)
+      let scale = minSurface.width / logicalSize.width
+      let released = ViewerVideoLayout.result(
+        logicalPoints: logicalSize, requestedScale: scale,
+        fitFraction: ViewerVideoLayout.manualFitFraction,
+        visibleFrame: roomy, chromeHeight: chrome)
+      precondition(abs(released.contentSize.width - minimum.width) < 0.01)
+      precondition(abs(released.contentSize.height - (minimum.height - chrome)) < 0.01)
+      precondition(abs(released.effectiveScale - scale) < 0.001)
+      let below = ViewerVideoLayout.result(
+        logicalPoints: logicalSize, requestedScale: 0.05,
+        fitFraction: ViewerVideoLayout.manualFitFraction,
+        visibleFrame: roomy, chromeHeight: chrome)
+      precondition(below.contentSize.width >= ViewerVideoLayout.minimumSurfaceSize.width - 0.001)
+      precondition(abs(below.effectiveScale - scale) < 0.001)
+    }
+    // Extreme aspect ratios clamp to the visible area and letterbox the picture
+    // inside the minimum surface instead of growing past the screen.
+    for (logicalSize, visibleSize) in [
+      (CGSize(width: 400, height: 1300), CGSize(width: 1440, height: 850)),
+      (CGSize(width: 300, height: 1200), CGSize(width: 1280, height: 775)),
+      (CGSize(width: 250, height: 1400), CGSize(width: 2560, height: 1409)),
+      (CGSize(width: 2000, height: 150), CGSize(width: 1440, height: 850)),
+      (CGSize(width: 1600, height: 130), CGSize(width: 1440, height: 850)),
+    ] {
+      let chrome: CGFloat = 32
+      let layout = ViewerVideoLayout.result(
+        logicalPoints: logicalSize, requestedScale: 1,
+        fitFraction: ViewerVideoLayout.manualFitFraction,
+        visibleFrame: visibleSize, chromeHeight: chrome)
+      precondition(layout.contentSize.width <= visibleSize.width + 0.01)
+      precondition(layout.contentSize.height + chrome <= visibleSize.height + 0.01)
+      precondition(
+        layout.contentSize.width >= ViewerVideoLayout.minimumSurfaceSize.width - 0.01)
+      precondition(
+        layout.contentSize.height - ViewerVideoLayout.headerHeight
+          >= ViewerVideoLayout.minimumSurfaceSize.height - 0.01)
+      let minimum = ViewerVideoLayout.minimumFrameSize(
+        logicalPoints: logicalSize, visibleFrame: visibleSize, chromeHeight: chrome)
+      let maximum = ViewerVideoLayout.maximumFrameSize(
+        logicalPoints: logicalSize, visibleFrame: visibleSize, chromeHeight: chrome)
+      precondition(abs(minimum.width - maximum.width) < 0.01)
+      precondition(abs(minimum.height - maximum.height) < 0.01)
+      precondition(minimum.width <= visibleSize.width + 0.01)
+      precondition(minimum.height <= visibleSize.height + 0.01)
+      let dragged = ViewerVideoLayout.dragFrame(
+        proposed: CGSize(width: 1, height: 1), current: CGSize(width: 500, height: 500),
+        logicalPoints: logicalSize, visibleFrame: visibleSize, chromeHeight: chrome)
+      precondition(abs(dragged.width - minimum.width) < 0.01)
+      precondition(abs(dragged.height - minimum.height) < 0.01)
+      let released = ViewerVideoLayout.result(
+        logicalPoints: logicalSize, requestedScale: layout.effectiveScale,
+        fitFraction: ViewerVideoLayout.manualFitFraction,
+        visibleFrame: visibleSize, chromeHeight: chrome)
+      precondition(abs(released.contentSize.width - layout.contentSize.width) < 0.01)
+      precondition(abs(released.contentSize.height - layout.contentSize.height) < 0.01)
+    }
+    // One predicate decides both the drag shape and the release behavior.
+    precondition(
+      ViewerResizePolicy.resizesRemoteWindow(zoom: .automatic, authorized: true, focused: true))
+    precondition(
+      !ViewerResizePolicy.resizesRemoteWindow(zoom: .automatic, authorized: true, focused: false))
+    precondition(
+      !ViewerResizePolicy.resizesRemoteWindow(zoom: .automatic, authorized: false, focused: true))
+    precondition(
+      !ViewerResizePolicy.resizesRemoteWindow(zoom: .custom(1), authorized: true, focused: true))
+
+    // Real ViewerWindow drag/release/restore behavior (no decoder required).
+    _ = NSApplication.shared
+    let windowVisible = NSRect(x: 0, y: 0, width: 2200, height: 1450)
+    func viewer(
+      _ logical: CGSize, zoom: ViewerZoom = .automatic, authorized: Bool, focused: Bool
+    ) -> ViewerWindow {
+      let window = ViewerWindow(peer: "Fixture", windowTitle: "Window", pin: "pin", selectedAt: 0)
+      window.prepareForTesting(
+        logical: logical, zoom: zoom, authorized: authorized, focused: focused,
+        visibleFrame: windowVisible)
+      return window
+    }
+    func chrome(_ window: ViewerWindow) -> CGFloat {
+      window.window.frame.height
+        - window.window.contentRect(forFrameRect: window.window.frame).height
+    }
+    func content(_ window: ViewerWindow) -> CGSize {
+      window.window.contentRect(forFrameRect: window.window.frame).size
+    }
+    func endLiveResize(_ window: ViewerWindow, frameSize: NSSize) {
+      window.window.setFrame(
+        NSRect(origin: window.window.frame.origin, size: frameSize), display: false)
+      window.windowDidEndLiveResize(
+        Notification(name: NSWindow.didEndLiveResizeNotification, object: window.window))
+    }
+    // Releasing a minimum drag keeps the minimum frame instead of bouncing.
+    for logicalSize in [
+      CGSize(width: 1200, height: 700), CGSize(width: 2560, height: 1440),
+      CGSize(width: 400, height: 900),
+    ] {
+      let window = viewer(logicalSize, authorized: false, focused: false)
+      let dragChrome = chrome(window)
+      let minimum = window.windowWillResize(window.window, to: NSSize(width: 1, height: 1))
+      endLiveResize(window, frameSize: minimum)
+      let after = window.window.frame.size
+      precondition(abs(after.width - minimum.width) < 1.01)
+      precondition(abs(after.height - minimum.height) < 1.01)
+      precondition(after.width >= ViewerVideoLayout.minimumSurfaceSize.width - 1.01)
+      let draggedSurface = CGSize(
+        width: minimum.width,
+        height: minimum.height - dragChrome - ViewerVideoLayout.headerHeight)
+      precondition(
+        abs(draggedSurface.width / draggedSurface.height - logicalSize.width / logicalSize.height)
+          < 0.001)
+      precondition(
+        abs(window.zoomForTesting.requestedScale - draggedSurface.width / logicalSize.width)
+          < 0.001)
+      let afterContent = content(window)
+      precondition(afterContent.width >= ViewerVideoLayout.minimumSurfaceSize.width - 1.01)
+      precondition(
+        afterContent.height - ViewerVideoLayout.headerHeight
+          >= ViewerVideoLayout.minimumSurfaceSize.height - 1.01)
+    }
+    // Extreme aspect ratios stay inside the visible area, keep the header
+    // width, and keep the same size when dragged smaller or larger.
+    for (logicalSize, visibleSize) in [
+      (CGSize(width: 400, height: 1300), CGSize(width: 1440, height: 850)),
+      (CGSize(width: 300, height: 1200), CGSize(width: 1280, height: 775)),
+      (CGSize(width: 250, height: 1400), CGSize(width: 2560, height: 1409)),
+      (CGSize(width: 2000, height: 150), CGSize(width: 1440, height: 850)),
+      (CGSize(width: 1600, height: 130), CGSize(width: 1440, height: 850)),
+    ] {
+      let extremeVisible = NSRect(x: 0, y: 0, width: visibleSize.width, height: visibleSize.height)
+      let window = ViewerWindow(peer: "Fixture", windowTitle: "Window", pin: "pin", selectedAt: 0)
+      window.prepareForTesting(
+        logical: logicalSize, zoom: .automatic, authorized: false, focused: false,
+        visibleFrame: extremeVisible)
+      precondition(window.window.frame.width <= extremeVisible.width + 1.01)
+      precondition(window.window.frame.height <= extremeVisible.height + 1.01)
+      for proposed in [NSSize(width: 1, height: 1), NSSize(width: 3000, height: 3000)] {
+        let allowed = window.windowWillResize(window.window, to: proposed)
+        precondition(allowed.width <= extremeVisible.width + 1.01)
+        precondition(allowed.height <= extremeVisible.height + 1.01)
+        precondition(allowed.width >= ViewerVideoLayout.minimumSurfaceSize.width - 1.01)
+        precondition(
+          allowed.height - chrome(window) - ViewerVideoLayout.headerHeight
+            >= ViewerVideoLayout.minimumSurfaceSize.height - 1.01)
+        endLiveResize(window, frameSize: allowed)
+        let after = window.window.frame.size
+        precondition(abs(after.width - allowed.width) < 1.01)
+        precondition(abs(after.height - allowed.height) < 1.01)
+        precondition(after.width <= extremeVisible.width + 1.01)
+        precondition(after.height <= extremeVisible.height + 1.01)
+      }
+    }
+    // A rejected or revoked resize restores the pre-drag layout, including the
+    // first-picture 86% fit, instead of jumping to 100% of the visible frame.
+    let restoreViewer = viewer(
+      CGSize(width: 2000, height: 1200), zoom: .automatic, authorized: true, focused: true)
+    let initialContent = content(restoreViewer)
+    let restoreChrome = chrome(restoreViewer)
+    let manualFit = ViewerVideoLayout.result(
+      logicalPoints: CGSize(width: 2000, height: 1200), requestedScale: 1,
+      fitFraction: ViewerVideoLayout.manualFitFraction,
+      visibleFrame: windowVisible.size, chromeHeight: restoreChrome)
+    precondition(initialContent.width < manualFit.contentSize.width - 1)
+    var resizeRequests: [CGSize] = []
+    restoreViewer.onResize = { resizeRequests.append($0) }
+    let proposed = NSSize(width: 1700, height: 1100)
+    let allowed = restoreViewer.windowWillResize(restoreViewer.window, to: proposed)
+    precondition(abs(allowed.width - proposed.width) < 0.01)
+    precondition(abs(allowed.height - proposed.height) < 0.01)
+    endLiveResize(restoreViewer, frameSize: allowed)
+    precondition(resizeRequests.count == 1)
+    restoreViewer.restorePictureLayout()
+    let restored = content(restoreViewer)
+    precondition(abs(restored.width - initialContent.width) < 1.01)
+    precondition(abs(restored.height - initialContent.height) < 1.01)
+    precondition(restored.width < manualFit.contentSize.width - 1)
+    // After a later layout at 100%, restore follows that layout instead.
+    restoreViewer.updateGeometry(
+      SourceVideoGeometry(windowWidth: 2000, windowHeight: 1201, backingScale: 2))
+    let fullContent = content(restoreViewer)
+    precondition(fullContent.width > initialContent.width + 1)
+    var secondRequests: [CGSize] = []
+    restoreViewer.onResize = { secondRequests.append($0) }
+    let secondAllowed = restoreViewer.windowWillResize(
+      restoreViewer.window, to: NSSize(width: 1500, height: 900))
+    precondition(abs(secondAllowed.width - 1500) < 0.01)
+    precondition(abs(secondAllowed.height - 900) < 0.01)
+    endLiveResize(restoreViewer, frameSize: secondAllowed)
+    precondition(secondRequests.count == 1)
+    restoreViewer.restorePictureLayout()
+    let restoredFull = content(restoreViewer)
+    precondition(abs(restoredFull.width - fullContent.width) < 1.01)
+    precondition(abs(restoredFull.height - fullContent.height) < 1.01)
+    // Automatic + authorized resizes the remote window only while focused; an
+    // unfocused drag is a local aspect-locked zoom in both will/did callbacks.
+    let focusedViewer = viewer(
+      CGSize(width: 1200, height: 700), zoom: .automatic, authorized: true, focused: true)
+    var focusedRequests: [CGSize] = []
+    focusedViewer.onResize = { focusedRequests.append($0) }
+    let free = focusedViewer.windowWillResize(
+      focusedViewer.window, to: NSSize(width: 900, height: 500))
+    precondition(abs(free.width - 900) < 0.01)
+    precondition(abs(free.height - 500) < 0.01)
+    endLiveResize(focusedViewer, frameSize: free)
+    precondition(focusedRequests.count == 1)
+    let unfocusedViewer = viewer(
+      CGSize(width: 1200, height: 700), zoom: .automatic, authorized: true, focused: false)
+    let unfocusedChrome = chrome(unfocusedViewer)
+    var unfocusedRequests: [CGSize] = []
+    unfocusedViewer.onResize = { unfocusedRequests.append($0) }
+    let locked = unfocusedViewer.windowWillResize(
+      unfocusedViewer.window,
+      to: NSSize(width: 900, height: unfocusedViewer.window.frame.height))
+    precondition(abs(locked.width - 900) < 0.01)
+    precondition(
+      abs(locked.height - (900 * 700 / 1200 + unfocusedChrome + ViewerVideoLayout.headerHeight))
+        < 0.01)
+    endLiveResize(unfocusedViewer, frameSize: locked)
+    precondition(unfocusedRequests.isEmpty)
+    precondition(!unfocusedViewer.zoomForTesting.isAutomatic)
+    precondition(abs(unfocusedViewer.zoomForTesting.requestedScale - 0.75) < 0.01)
     precondition(
       !ViewerVideoLayout.needsAspectUpdate(
         current: CGSize(width: 2560, height: 1344), next: CGSize(width: 2560, height: 1345)))
@@ -545,6 +853,52 @@ private enum AccessChecks {
     precondition(
       SharingError.windowMismatch.localizedDescription
         != SharingError.invalidMessage.localizedDescription)
+    // Only actionable controls take AXPress; text and web content use a routed click.
+    precondition(AXPressPolicy.isPressable(kAXButtonRole))
+    precondition(AXPressPolicy.isPressable(kAXCheckBoxRole))
+    precondition(AXPressPolicy.isPressable("AXLink"))
+    precondition(AXPressPolicy.isPressable("AXSwitch"))
+    precondition(!AXPressPolicy.isPressable(kAXTextFieldRole))
+    precondition(!AXPressPolicy.isPressable(kAXTextAreaRole))
+    precondition(!AXPressPolicy.isPressable(kAXStaticTextRole))
+    precondition(!AXPressPolicy.isPressable("AXWebArea"))
+    precondition(!AXPressPolicy.isPressable(nil))
+    // Routed pointer events carry the target window number so postToPid
+    // reaches the window instead of being discarded by AppKit.
+    let routedWindow: CGWindowID = 424242
+    let primaryHeight =
+      NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+    guard
+      let scroll = RoutedPointerEvents.scroll(
+        .scrollDown, at: CGPoint(x: 120, y: 80), window: routedWindow)
+    else { preconditionFailure("Unable to build a routed scroll event") }
+    precondition(
+      scroll.getIntegerValueField(RoutedPointerEvents.windowNumberField) == Int64(routedWindow))
+    precondition(abs(scroll.location.x - 120) < 0.01 && abs(scroll.location.y - 80) < 0.01)
+    let scrollEvent = NSEvent(cgEvent: scroll)
+    precondition(scrollEvent?.type == .scrollWheel)
+    precondition(scrollEvent?.windowNumber == Int(routedWindow))
+    precondition(scrollEvent?.scrollingDeltaY == -2)
+    precondition(abs((scrollEvent?.locationInWindow.x ?? 0) - 120) < 0.01)
+    precondition(abs((scrollEvent?.locationInWindow.y ?? 0) - (primaryHeight - 80)) < 0.01)
+    guard
+      let mouse = RoutedPointerEvents.mouse(
+        .leftMouseDown, at: CGPoint(x: 120, y: 80), window: routedWindow, clickCount: 2,
+        pressure: 1)
+    else { preconditionFailure("Unable to build a routed mouse event") }
+    precondition(
+      mouse.getIntegerValueField(RoutedPointerEvents.windowNumberField) == Int64(routedWindow))
+    precondition(
+      mouse.getIntegerValueField(.mouseEventWindowUnderMousePointer) == Int64(routedWindow))
+    precondition(
+      mouse.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent)
+        == Int64(routedWindow))
+    let mouseEvent = NSEvent(cgEvent: mouse)
+    precondition(mouseEvent?.type == .leftMouseDown)
+    precondition(mouseEvent?.windowNumber == Int(routedWindow))
+    precondition(mouseEvent?.clickCount == 2)
+    precondition(abs((mouseEvent?.locationInWindow.x ?? 0) - 120) < 0.01)
+    precondition(abs((mouseEvent?.locationInWindow.y ?? 0) - (primaryHeight - 80)) < 0.01)
     print("PASS  AX window matching requires a unique verifiable identity")
   }
 
@@ -582,6 +936,23 @@ private enum AccessChecks {
     let protectedCopy = try decode.decode(
       ScopedVideoRequest.self, from: codec.encode(protected))
     precondition(protectedCopy == protected && protectedCopy.fec == true)
+    // Optional logical geometry travels with start and resize updates; older
+    // status messages without it still decode and fall back to frame pixels.
+    let geometry = SourceVideoGeometry(windowWidth: 1200, windowHeight: 700, backingScale: 2)
+    precondition(geometry.isValid && geometry.logicalSize == CGSize(width: 1200, height: 700))
+    precondition(
+      !SourceVideoGeometry(windowWidth: 0, windowHeight: 700, backingScale: 2).isValid)
+    let withGeometry = ScopedVideoStatus(
+      id: start.id, stream: start.stream, ok: true, message: "", geometry: geometry)
+    let geometryStatus = try decode.decode(ScopedVideoStatus.self, from: codec.encode(withGeometry))
+    precondition(geometryStatus == withGeometry && geometryStatus.geometry == geometry)
+    let update = ScopedVideoGeometry(id: start.id, stream: start.stream, geometry: geometry)
+    let updateCopy = try decode.decode(ScopedVideoGeometry.self, from: codec.encode(update))
+    precondition(updateCopy == update)
+    let legacy = try decode.decode(
+      ScopedVideoStatus.self,
+      from: Data(#"{"id":"Fixture B","stream":2,"ok":true,"message":""}"#.utf8))
+    precondition(legacy.geometry == nil)
     print("PASS  start, status and stop preserve scoped identity and optional FEC")
   }
 
@@ -591,7 +962,12 @@ private enum AccessChecks {
     let click = WindowControlEvent(
       id: "A", revision: 9, sequence: 3, action: .click, focused: true, x: 0.25, y: 0.75)
     let clickCopy = try decode.decode(WindowControlEvent.self, from: codec.encode(click))
-    precondition(clickCopy == click)
+    precondition(clickCopy == click && clickCopy.clickCount == nil)
+    let doubleClick = WindowControlEvent(
+      id: "A", revision: 9, sequence: 5, action: .click, focused: true, x: 0.25, y: 0.75,
+      clickCount: 2)
+    let doubleCopy = try decode.decode(WindowControlEvent.self, from: codec.encode(doubleClick))
+    precondition(doubleCopy == doubleClick && doubleCopy.clickCount == 2)
     let resize = WindowControlEvent(
       id: "A", revision: 9, sequence: 4, action: .resize, focused: true,
       width: 1280, height: 720)
@@ -635,6 +1011,32 @@ private enum AccessChecks {
     precondition(state.accept(event(7, .click, focused: true)) == nil)
     state.reset()
     precondition(!state.focused && state.accept(event(1, .focus, focused: true)) == nil)
+    // Control stays valid from its grant revision until revoked; unrelated
+    // access bumps must not drop it, but older grants and missing grants do.
+    precondition(ControlEventPolicy.accepts(revision: 5, grantRevision: 5))
+    precondition(ControlEventPolicy.accepts(revision: 6, grantRevision: 5))
+    precondition(!ControlEventPolicy.accepts(revision: 4, grantRevision: 5))
+    precondition(!ControlEventPolicy.accepts(revision: 5, grantRevision: nil))
+    precondition(ControlResultPolicy.accepts(revision: 7, grantRevision: 5, authorized: true))
+    precondition(!ControlResultPolicy.accepts(revision: 4, grantRevision: 5, authorized: true))
+    precondition(ControlResultPolicy.accepts(revision: 4, grantRevision: nil, authorized: false))
+    let focusPaused = WindowControlResult(
+      id: "A", revision: 5, sequence: 2, outcome: .paused, message: "只读 · 接收窗口未聚焦")
+    precondition(
+      ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: true, authorized: true, lastFocusSent: nil))
+    precondition(
+      ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: true, authorized: true, lastFocusSent: false))
+    precondition(
+      !ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: true, authorized: true, lastFocusSent: true))
+    precondition(
+      !ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: false, authorized: true, lastFocusSent: nil))
+    precondition(
+      !ControlResultPolicy.needsFocusResync(
+        focusPaused, viewerFocused: true, authorized: false, lastFocusSent: nil))
     print("PASS  control events reject replays and stay read-only without receiver focus")
   }
 
@@ -714,19 +1116,23 @@ private enum AccessChecks {
     func send(_ event: WindowControlEvent) async throws -> WindowControlResult {
       try await session.receiveControl(
         event.action == .resize ? .resize : .input, body: encoder.encode(event))
-      let (raw, body) = try await viewer.receive()
-      precondition(raw == MessageKind.operationResult.rawValue)
-      return try decoder.decode(WindowControlResult.self, from: body)
+      while true {
+        let (raw, body) = try await viewer.receive()
+        if raw == MessageKind.controlStatus.rawValue { continue }
+        precondition(raw == MessageKind.operationResult.rawValue)
+        return try decoder.decode(WindowControlResult.self, from: body)
+      }
     }
     var sequence: UInt64 = 0
     func event(
       _ action: WindowControlAction, focused: Bool = true,
-      x: Double? = nil, y: Double? = nil, width: Double? = nil, height: Double? = nil
+      x: Double? = nil, y: Double? = nil, width: Double? = nil, height: Double? = nil,
+      clickCount: Int? = nil, revision: UInt64? = nil
     ) -> WindowControlEvent {
       sequence += 1
       return WindowControlEvent(
-        id: "A", revision: access.revision, sequence: sequence, action: action,
-        focused: focused, x: x, y: y, width: width, height: height)
+        id: "A", revision: revision ?? access.revision, sequence: sequence, action: action,
+        focused: focused, x: x, y: y, width: width, height: height, clickCount: clickCount)
     }
     let focusResult = try await send(event(.focus))
     precondition(focusResult.outcome == .applied)
@@ -749,6 +1155,24 @@ private enum AccessChecks {
     let secondReplay = try await send(replay)
     precondition(secondReplay.outcome == .denied)
     precondition(windows.events.count == 4)
+    // An unrelated access revision bump must not drop a still-granted window.
+    let grantRevision = access.revision
+    session.allowViewing("B", allow: true)
+    let (bumpRaw, bumpBody) = try await viewer.receive()
+    precondition(bumpRaw == MessageKind.access.rawValue)
+    let bumped = try decoder.decode(AccessSnapshot.self, from: bumpBody)
+    precondition(bumped.revision > grantRevision)
+    precondition(bumped.windows.contains { $0.id == "A" && $0.control })
+    let staleRevisionClick = try await send(event(.click, x: 0.5, y: 0.5, clickCount: 2))
+    precondition(staleRevisionClick.outcome == .applied)
+    precondition(windows.events.count == 5)
+    // Revoking control rejects events created under the previous grant.
+    session.allowControl("A", allow: false)
+    let (revokeRaw, _) = try await viewer.receive()
+    precondition(revokeRaw == MessageKind.access.rawValue)
+    let revokedClick = try await send(event(.click, x: 0.5, y: 0.5))
+    precondition(revokedClick.outcome == .denied)
+    precondition(windows.events.count == 5)
     print("PASS  control loopback applies click and resize, pauses without focus and rejects replays")
   }
 
@@ -812,9 +1236,12 @@ private enum AccessChecks {
         x: action == .click ? 0.5 : nil, y: action == .click ? 0.5 : nil)
       try await session.receiveControl(
         action == .resize ? .resize : .input, body: encoder.encode(event))
-      let (raw, body) = try await viewer.receive()
-      precondition(raw == MessageKind.operationResult.rawValue)
-      return try decoder.decode(WindowControlResult.self, from: body)
+      while true {
+        let (raw, body) = try await viewer.receive()
+        if raw == MessageKind.controlStatus.rawValue { continue }
+        precondition(raw == MessageKind.operationResult.rawValue)
+        return try decoder.decode(WindowControlResult.self, from: body)
+      }
     }
     let focus = try await send(.focus)
     precondition(focus.outcome == .unavailable)

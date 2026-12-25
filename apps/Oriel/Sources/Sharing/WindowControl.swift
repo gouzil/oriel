@@ -22,6 +22,8 @@ struct WindowControlEvent: Codable, Equatable {
   var endY: Double?
   var width: Double?
   var height: Double?
+  /// Pointer click state (1 = single click, 2 = double click, ...).
+  var clickCount: Int?
 }
 
 enum WindowControlOutcome: String, Codable {
@@ -106,6 +108,33 @@ struct WindowControlState {
     WindowControlResult(
       id: event.id, revision: event.revision, sequence: event.sequence,
       outcome: outcome, message: message)
+  }
+}
+
+/// Control permission is valid from the access revision that granted it until
+/// it is revoked. Unrelated access changes (window titles, other grants) bump
+/// the global revision but must not invalidate still-granted control.
+enum ControlEventPolicy {
+  static func accepts(revision: UInt64, grantRevision: UInt64?) -> Bool {
+    guard let grantRevision else { return false }
+    return revision >= grantRevision
+  }
+}
+
+enum ControlResultPolicy {
+  /// An authorized window accepts results from the grant revision onward.
+  /// Read-only availability statuses carry no grant and are informational.
+  static func accepts(revision: UInt64, grantRevision: UInt64?, authorized: Bool) -> Bool {
+    guard authorized else { return true }
+    return ControlEventPolicy.accepts(revision: revision, grantRevision: grantRevision)
+  }
+
+  /// The source gate rejected a gesture because it thinks the receiver window
+  /// lost focus while we know it is focused (for example during activation).
+  static func needsFocusResync(
+    _ result: WindowControlResult, viewerFocused: Bool, authorized: Bool, lastFocusSent: Bool?
+  ) -> Bool {
+    authorized && viewerFocused && result.isFocusPause && lastFocusSent != true
   }
 }
 

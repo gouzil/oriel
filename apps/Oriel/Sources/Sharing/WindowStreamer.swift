@@ -99,6 +99,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   private var qualityQueue = VideoQualityQueue<QualityTarget>()
   private var qualityTask: Task<Void, Never>?
   private let onQualityStatus: (String) -> Void
+  private let onGeometry: (SourceVideoGeometry) -> Void
   private let send: (Data, Bool, Int64) -> Void
   private let failed: (String) -> Void
   private let onStats: (VideoMetrics) -> Void
@@ -134,7 +135,8 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     send: @escaping (Data, Bool, Int64) -> Void,
     failed: @escaping (String) -> Void,
     onStats: @escaping (VideoMetrics) -> Void,
-    onQualityStatus: @escaping (String) -> Void
+    onQualityStatus: @escaping (String) -> Void,
+    onGeometry: @escaping (SourceVideoGeometry) -> Void = { _ in }
   ) {
     self.window = window
     let ownerPID = window.owningApplication?.processID
@@ -144,6 +146,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     self.failed = failed
     self.onStats = onStats
     self.onQualityStatus = onQualityStatus
+    self.onGeometry = onGeometry
     self.profile = quality.profile(active: AutoQualityPolicy.ownerIsActive(
       frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
       ownerPID: ownerPID))
@@ -215,6 +218,15 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     enqueueQuality(for: quality.profile(active: ownerIsActive))
   }
 
+  /// Current logical window size in points and the source screen backing scale.
+  @MainActor func currentGeometry() -> SourceVideoGeometry {
+    let scale =
+      configuredBackingScale ?? CaptureGeometry.backingScale(for: liveWindowFrame() ?? window.frame)
+    return SourceVideoGeometry(
+      windowWidth: Double(captureSize.width), windowHeight: Double(captureSize.height),
+      backingScale: Double(scale))
+  }
+
   @MainActor func windowDidResize(width: Double, height: Double) {
     guard width.isFinite, height.isFinite, width > 0, height > 0, !cancelled else { return }
     let size = CGSize(width: width, height: height)
@@ -242,7 +254,9 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       else { return false }
       let fps = self.sampleQueue.sync { self.profile.fps }
       let configuration = self.makeConfiguration(fps: fps)
-      return (try? await stream.updateConfiguration(configuration)) != nil
+      guard (try? await stream.updateConfiguration(configuration)) != nil else { return false }
+      self.onGeometry(self.currentGeometry())
+      return true
     }
     configurationTask = task
   }
