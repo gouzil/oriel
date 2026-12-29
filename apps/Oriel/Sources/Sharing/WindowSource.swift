@@ -78,26 +78,38 @@ nonisolated enum RoutedPointerEvents {
   /// `windowNumber`; CoreGraphics has no public `CGEventField` case for it.
   static let windowNumberField = CGEventField(rawValue: 51)!
 
-  static func mouse(
+  // AppKit stores the window-relative offset separately. A foreign window
+  // cannot be resolved here, and changing the window field on a proxy NSEvent
+  // can leave its original AppKit window attached.
+  private typealias SetLocation = @convention(c) (CGEvent, CGPoint) -> Void
+  private static let setLocal: SetLocation? = {
+    guard let handle = UnsafeMutableRawPointer(bitPattern: -2),
+      let symbol = dlsym(handle, "CGEventSetWindowLocation") else { return nil }
+    return unsafeBitCast(symbol, to: SetLocation.self)
+  }()
+
+  @MainActor static func mouse(
     _ type: NSEvent.EventType, at point: CGPoint, window: CGWindowID,
-    clickCount: Int, pressure: Float
+    frame: CGRect, clickCount: Int, pressure: Float, useWindowOffset: Bool = true
   ) -> CGEvent? {
-    // NSEvent screen coordinates start at the primary display's bottom-left,
-    // while AX, CGWindowList and CGEvent use top-left global coordinates.
-    // The target belongs to another process, so AppKit cannot resolve its
-    // frame and keeps `location` as screen coordinates (a same-process window
-    // number would make NSEvent treat `location` as window-local).
-    let primaryHeight =
-      NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
-    let location = NSPoint(x: point.x, y: primaryHeight - point.y)
+    guard frame.contains(point) else { return nil }
+    let local = CGPoint(x: point.x - frame.minX, y: frame.maxY - point.y)
+    let resolved = NSApp?.window(withWindowNumber: Int(window))
     guard
       let event = NSEvent.mouseEvent(
-        with: type, location: location, modifierFlags: [],
+        with: type, location: local, modifierFlags: [],
         timestamp: ProcessInfo.processInfo.systemUptime,
         windowNumber: Int(window), context: nil, eventNumber: 0,
         clickCount: clickCount, pressure: pressure),
       let cg = event.cgEvent
     else { return nil }
+    if useWindowOffset, let setLocal {
+      cg.location = point
+      setLocal(cg, CGPoint(x: local.x, y: point.y - frame.minY))
+    } else {
+      guard let resolved, event.window === resolved, cg.location == point,
+        NSEvent(cgEvent: cg)?.locationInWindow == local else { return nil }
+    }
     setWindow(cg, window)
     cg.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window))
     cg.setIntegerValueField(
@@ -294,10 +306,14 @@ final class MacWindows: WindowSource {
       return result(event, .unavailable, "缺少辅助功能权限")
     }
     do {
-      let target = try await resolveTarget(event.id)
+      // Keep grant validation and dispatch on the same main-actor turn.
+      let target = try currentTarget(event.id)
       let availability = validate(target)
       guard case .available = availability else {
         return result(event, availability)
+      }
+      if event.action != .click && !focused(target) {
+        return result(event, .paused, "源机上的目标窗口未聚焦")
       }
       switch event.action {
       case .focus:
@@ -319,9 +335,13 @@ final class MacWindows: WindowSource {
   }
 
   private func resolveTarget(_ id: String) async throws -> ControlTarget {
-    if let cached = controls[id] { return cached }
+    if controls[id] == nil && known[id] == nil { _ = try await inventory() }
+    return try currentTarget(id)
+  }
+
+  private func currentTarget(_ id: String) throws -> ControlTarget {
     guard permissions.accessibility else { throw SharingError.unavailable }
-    if known[id] == nil { _ = try await inventory() }
+    if let cached = controls[id] { return cached }
     guard let window = known[id], let owner = window.owningApplication,
       let app = NSRunningApplication(processIdentifier: owner.processID),
       let launched = app.launchDate else { throw SharingError.unavailable }
@@ -381,63 +401,96 @@ final class MacWindows: WindowSource {
     guard row[kCGWindowIsOnscreen as String] as? Bool == true else {
       return .paused("源窗口不在当前桌面")
     }
-    guard let key = axElement(target.axApplication, kAXFocusedWindowAttribute),
-      CFEqual(key, target.witness) else {
-      return .paused("源机上的目标窗口未聚焦")
-    }
     return .available
   }
 
+  private func focused(_ target: ControlTarget) -> Bool {
+    guard let key = axElement(target.axApplication, kAXFocusedWindowAttribute),
+      CFEqual(key, target.witness) else {
+      return false
+    }
+    return true
+  }
+
   private func click(_ event: WindowControlEvent, _ target: ControlTarget) -> WindowControlResult {
-    guard let point = point(event.x, event.y, in: target) else {
+    guard let frame = gestureFrame(event, target) else {
+      return result(event, .paused, "无法确认点击窗口或尺寸")
+    }
+    guard let point = point(event.x, event.y, in: frame) else {
       return result(event, .failed, "点击坐标无效")
     }
-    guard topWindow(at: point, matches: target) else {
-      return result(event, .paused, "源机上的目标窗口被遮挡")
+    let window = target.window.windowID
+    func owns(_ element: AXUIElement) -> Bool {
+      var pid: pid_t = 0
+      guard AXUIElementGetPid(element, &pid) == .success, pid == target.pid,
+        let owner = axElement(element, kAXWindowAttribute), CFEqual(owner, target.witness)
+      else { return false }
+      return belongs(element, to: target.witness)
     }
-    if let element = element(at: point, in: target), belongs(element, to: target.witness),
+    if let element = element(at: point, in: target), owns(element),
       AXPressPolicy.isPressable(role(element)),
       actionNames(element).contains(kAXPressAction),
-      AXUIElementPerformAction(element, kAXPressAction as CFString) == .success {
+      bounds(element)?.contains(point) == true, event.clickCount ?? 1 == 1 {
+      guard owns(element), bounds(element)?.contains(point) == true,
+        validGesture(event, target, frame: frame) else {
+        return result(event, .paused, "无法确认按钮归属")
+      }
+      guard AXUIElementPerformAction(element, kAXPressAction as CFString) == .success else {
+        return result(event, .failed, "无法确认按钮响应")
+      }
       return result(event, .applied, "已点击")
+    }
+    guard CGPreflightPostEventAccess() else {
+      return result(event, .unavailable, "源机缺少事件投递权限")
     }
     guard
       postClick(
-        at: point, window: target.window.windowID, clickCount: event.clickCount ?? 1,
-        to: target.pid)
+        at: point, window: window, frame: frame, clickCount: event.clickCount ?? 1,
+        to: target.pid, verify: { validGesture(event, target, frame: frame) })
     else {
-      return result(event, .failed, "无法生成点击事件")
+      return result(event, .paused, "无法确认点击目标或生成事件")
     }
-    return result(event, .applied, "已点击")
+    return result(event, .applied, "已投递点击")
   }
 
   private func drag(_ event: WindowControlEvent, _ target: ControlTarget) -> WindowControlResult {
-    guard let start = point(event.x, event.y, in: target),
-      let end = point(event.endX, event.endY, in: target) else {
+    guard let frame = gestureFrame(event, target) else {
+      return result(event, .paused, "无法确认拖动窗口或尺寸")
+    }
+    guard let start = point(event.x, event.y, in: frame),
+      let end = point(event.endX, event.endY, in: frame) else {
       return result(event, .failed, "拖动坐标无效")
     }
     guard topWindow(at: start, matches: target), topWindow(at: end, matches: target) else {
       return result(event, .paused, "源机上的目标窗口被遮挡")
     }
-    guard postDrag(from: start, to: end, window: target.window.windowID, pid: target.pid) else {
+    guard CGPreflightPostEventAccess(),
+      postDrag(from: start, to: end, window: target.window.windowID, frame: frame, pid: target.pid,
+               verify: { validGesture(event, target, frame: frame) }) else {
       return result(event, .failed, "无法生成拖动事件")
     }
     return result(event, .applied, "已拖动")
   }
 
   private func scroll(_ event: WindowControlEvent, _ target: ControlTarget) -> WindowControlResult {
-    guard let point = point(event.x, event.y, in: target) else {
+    guard let frame = gestureFrame(event, target) else {
+      return result(event, .paused, "无法确认滚动窗口或尺寸")
+    }
+    guard let point = point(event.x, event.y, in: frame) else {
       return result(event, .failed, "滚动坐标无效")
     }
     guard topWindow(at: point, matches: target) else {
       return result(event, .paused, "源机上的目标窗口被遮挡")
     }
-    if let delivery = scroll(target, at: point, action: event.action) {
+    func verify() -> Bool {
+      topWindow(at: point, matches: target) && validGesture(event, target, frame: frame)
+    }
+    if let delivery = scroll(target, at: point, action: event.action, verify: verify) {
       return result(event, .applied, delivery)
     }
     guard
       postScroll(
-        event.action, at: point, window: target.window.windowID, pid: target.pid)
+        event.action, at: point, window: target.window.windowID, pid: target.pid, verify: verify)
     else {
       return result(event, .failed, "无法生成滚动事件")
     }
@@ -489,10 +542,22 @@ final class MacWindows: WindowSource {
     }
   }
 
-  private func point(_ x: Double?, _ y: Double?, in target: ControlTarget) -> CGPoint? {
-    guard let x, let y, x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y),
-      let frame = bounds(target.witness) else { return nil }
-    return CGPoint(x: frame.minX + x * frame.width, y: frame.minY + y * frame.height)
+  private func gestureFrame(_ event: WindowControlEvent, _ target: ControlTarget) -> CGRect? {
+    let id = target.window.windowID
+    guard axWindowID(target.witness) == id else { return nil }
+    return CaptureGeometry.verifiedFrame(
+      ax: bounds(target.witness), live: liveFrame(id), picture: event.pictureSize)
+  }
+
+  private func validGesture(_ event: WindowControlEvent, _ target: ControlTarget, frame: CGRect) -> Bool {
+    guard permissions.accessibility, case .available = validate(target),
+      event.action == .click || focused(target) else { return false }
+    return gestureFrame(event, target) == frame
+  }
+
+  private func point(_ x: Double?, _ y: Double?, in frame: CGRect) -> CGPoint? {
+    guard let x, let y, x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else { return nil }
+    return CaptureGeometry.pointer(x, y, in: frame)
   }
 
   private func windowRow(_ id: CGWindowID) -> [String: Any]? {
@@ -566,7 +631,7 @@ final class MacWindows: WindowSource {
     return (names as? [String]) ?? []
   }
 
-  private func scroll(_ target: ControlTarget, at point: CGPoint, action: WindowControlAction)
+  private func scroll(_ target: ControlTarget, at point: CGPoint, action: WindowControlAction, verify: () -> Bool)
     -> String?
   {
     // Scroll the area under the pointer rather than an unrelated sidebar.
@@ -575,7 +640,7 @@ final class MacWindows: WindowSource {
       ?? find(target.witness, where: { role($0) == kAXScrollAreaRole })
     guard let area else { return nil }
     let name = action == .scrollUp ? "AXScrollUpByPage" : "AXScrollDownByPage"
-    if actionNames(area).contains(name),
+    if actionNames(area).contains(name), verify(),
       AXUIElementPerformAction(area, name as CFString) == .success {
       return action == .scrollUp ? "已向上滚动" : "已向下滚动"
     }
@@ -588,7 +653,7 @@ final class MacWindows: WindowSource {
     else { return nil }
     let next = min(1, max(0, current + (action == .scrollUp ? -0.15 : 0.15)))
     guard
-      AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
+      verify(), AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
         == .success
     else { return nil }
     return action == .scrollUp ? "已向上滚动" : "已向下滚动"
@@ -622,28 +687,29 @@ final class MacWindows: WindowSource {
   }
 
   private func postClick(
-    at point: CGPoint, window: CGWindowID, clickCount: Int, to pid: pid_t
+    at point: CGPoint, window: CGWindowID, frame: CGRect, clickCount: Int, to pid: pid_t, verify: () -> Bool
   ) -> Bool {
     let count = min(3, max(1, clickCount))
     guard
       let down = RoutedPointerEvents.mouse(
-        .leftMouseDown, at: point, window: window, clickCount: count, pressure: 1),
+        .leftMouseDown, at: point, window: window, frame: frame, clickCount: count, pressure: 1),
       let up = RoutedPointerEvents.mouse(
-        .leftMouseUp, at: point, window: window, clickCount: count, pressure: 0)
+        .leftMouseUp, at: point, window: window, frame: frame, clickCount: count, pressure: 0)
     else { return false }
+    guard verify() else { return false }
     down.postToPid(pid)
     up.postToPid(pid)
     return true
   }
 
   private func postDrag(
-    from start: CGPoint, to end: CGPoint, window: CGWindowID, pid: pid_t
+    from start: CGPoint, to end: CGPoint, window: CGWindowID, frame: CGRect, pid: pid_t, verify: () -> Bool
   ) -> Bool {
     guard
       let down = RoutedPointerEvents.mouse(
-        .leftMouseDown, at: start, window: window, clickCount: 1, pressure: 1),
+        .leftMouseDown, at: start, window: window, frame: frame, clickCount: 1, pressure: 1),
       let up = RoutedPointerEvents.mouse(
-        .leftMouseUp, at: end, window: window, clickCount: 1, pressure: 0)
+        .leftMouseUp, at: end, window: window, frame: frame, clickCount: 1, pressure: 0)
     else { return false }
     var events: [CGEvent] = [down]
     for step in 1...8 {
@@ -652,21 +718,23 @@ final class MacWindows: WindowSource {
         x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
       guard
         let drag = RoutedPointerEvents.mouse(
-          .leftMouseDragged, at: point, window: window, clickCount: 1, pressure: 1)
+          .leftMouseDragged, at: point, window: window, frame: frame, clickCount: 1, pressure: 1)
       else { return false }
       events.append(drag)
     }
     events.append(up)
+    guard verify() else { return false }
     for event in events { event.postToPid(pid) }
     return true
   }
 
   private func postScroll(
-    _ action: WindowControlAction, at point: CGPoint, window: CGWindowID, pid: pid_t
+    _ action: WindowControlAction, at point: CGPoint, window: CGWindowID, pid: pid_t, verify: () -> Bool
   ) -> Bool {
     guard let event = RoutedPointerEvents.scroll(action, at: point, window: window) else {
       return false
     }
+    guard verify() else { return false }
     event.postToPid(pid)
     return true
   }

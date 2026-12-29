@@ -230,6 +230,10 @@ private enum AccessChecks {
       checkViewerVideoLayout()
       return
     }
+    if args.dropFirst() == ["--check-covered-click"] || args.dropFirst() == ["--check-open-click"] {
+      checkCoveredClick(covered: args.last == "--check-covered-click")
+      return
+    }
     if args.dropFirst() == ["--check-ax-window-match"] {
       checkAXWindowMatch()
       return
@@ -859,7 +863,98 @@ private enum AccessChecks {
     print("PASS  viewer content size keeps picture aspect with an unscaled header")
   }
 
-  private static func checkAXWindowMatch() {
+  @MainActor private static func checkCoveredClick(covered: Bool) {
+    final class Panel: NSPanel {
+      override var canBecomeKey: Bool { false }
+      override var canBecomeMain: Bool { false }
+    }
+    final class Button: NSButton {
+      var hits = 0
+      override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+      @objc func countHit() { hits += 1 }
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    app.finishLaunching()
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let rect = CGRect(x: 200, y: 100, width: 400, height: 300)
+    func makePanel() -> (NSPanel, Button) {
+      let panel = Panel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+      let button = Button(frame: CGRect(x: 80, y: 60, width: 80, height: 40))
+      button.target = button
+      button.action = #selector(Button.countHit)
+      panel.contentView!.addSubview(button)
+      return (panel, button)
+    }
+    let (a, target) = makePanel()
+    let (b, cover) = makePanel()
+    let (c, other) = makePanel()
+    defer { for panel in [a, b, c] { panel.orderOut(nil) } }
+    let height = NSScreen.screens.first!.frame.height
+    let frame = CGRect(x: 200, y: height - 400, width: 400, height: 300)
+    let point = CGPoint(x: 320, y: height - 180)
+    func dispatch(_ useWindowOffset: Bool) {
+      for type in [NSEvent.EventType.leftMouseUp, .leftMouseDown] {
+        guard let cg = RoutedPointerEvents.mouse(
+          type, at: point, window: CGWindowID(a.windowNumber), frame: frame,
+          clickCount: 1, pressure: 1, useWindowOffset: useWindowOffset),
+          let event = NSEvent(cgEvent: cg) else { preconditionFailure() }
+        precondition(event.window === a && event.locationInWindow == CGPoint(x: 120, y: 80))
+        // NSButton tracks the matching up in a nested AppKit event loop.
+        if type == .leftMouseUp { app.postEvent(event, atStart: true) }
+        else { event.window?.sendEvent(event) }
+      }
+    }
+    c.orderBack(nil)
+    a.orderFrontRegardless()
+    if covered {
+      b.order(.above, relativeTo: a.windowNumber)
+      precondition(b.isVisible && a.isVisible && b.frame == a.frame)
+    }
+    let cursor = NSEvent.mouseLocation
+    dispatch(covered)
+    precondition(target.hits == 1 && cover.hits == 0 && other.hits == 0)
+    precondition(!app.isActive, "probe app activated")
+    precondition(!a.isKeyWindow, "target became key")
+    precondition(NSEvent.mouseLocation == cursor, "pointer moved during dispatch")
+    precondition(NSWorkspace.shared.frontmostApplication?.processIdentifier == front)
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+      let foreign = RoutedPointerEvents.mouse(
+        type, at: point, window: 424242, frame: frame, clickCount: 1, pressure: 1,
+        useWindowOffset: false)
+      precondition(foreign == nil)
+      let local = RoutedPointerEvents.mouse(
+        type, at: point, window: CGWindowID(a.windowNumber), frame: frame, clickCount: 1,
+        pressure: 1, useWindowOffset: false)
+      precondition(local?.location == point)
+    }
+    let surface = VideoSurfaceView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+    a.contentView = surface
+    surface.videoSize = CGSize(width: 1600, height: 800)
+    var points: [CGPoint] = []
+    surface.onGesture = { action, start, _, _ in
+      precondition(action == .click)
+      points.append(start)
+    }
+    func pointer(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) -> NSEvent {
+      NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: y), modifierFlags: [],
+        timestamp: 1, windowNumber: a.windowNumber, context: nil, eventNumber: 0,
+        clickCount: 1, pressure: 1)!
+    }
+    for (x, y) in [(100.0, 200.0), (200, 150), (50, 20)] {
+      surface.mouseDown(with: pointer(.leftMouseDown, x, y))
+      surface.mouseUp(with: pointer(.leftMouseUp, x, y))
+    }
+    precondition(points == [CGPoint(x: 0.25, y: 0.25), CGPoint(x: 0.5, y: 0.5)])
+    surface.mouseDown(with: pointer(.leftMouseDown, 200, 150))
+    surface.videoSize = CGSize(width: 800, height: 400)
+    surface.mouseUp(with: pointer(.leftMouseUp, 200, 150))
+    precondition(points.count == 2)
+    print("PASS  manual NSPanel covered=\(covered) dispatch hits only A once per click, active=false, post permission=\(CGPreflightPostEventAccess())")
+  }
+
+  @MainActor private static func checkAXWindowMatch() {
     let frame = CGRect(x: 416, y: 194, width: 1728, height: 1083)
     func candidate(_ id: CGWindowID?, _ title: String, _ frame: CGRect?) -> AXWindowCandidate {
       AXWindowCandidate(windowID: id, title: title, frame: frame)
@@ -930,7 +1025,7 @@ private enum AccessChecks {
     precondition(abs((scrollEvent?.locationInWindow.y ?? 0) - (primaryHeight - 80)) < 0.01)
     guard
       let mouse = RoutedPointerEvents.mouse(
-        .leftMouseDown, at: CGPoint(x: 120, y: 80), window: routedWindow, clickCount: 2,
+        .leftMouseDown, at: CGPoint(x: 120, y: 80), window: routedWindow, frame: CGRect(x: 10, y: 10, width: 500, height: 500), clickCount: 2,
         pressure: 1)
     else { preconditionFailure("Unable to build a routed mouse event") }
     precondition(
@@ -946,6 +1041,58 @@ private enum AccessChecks {
     precondition(mouseEvent?.clickCount == 2)
     precondition(abs((mouseEvent?.locationInWindow.x ?? 0) - 120) < 0.01)
     precondition(abs((mouseEvent?.locationInWindow.y ?? 0) - (primaryHeight - 80)) < 0.01)
+    let negativeFrame = CGRect(x: -800, y: -200, width: 800, height: 400)
+    for (x, y, expected) in [(0.0, 0.0, CGPoint(x: -800, y: -200)),
+      (1, 0, CGPoint(x: -1, y: -200)), (0, 1, CGPoint(x: -800, y: 199)),
+      (1, 1, CGPoint(x: -1, y: 199)), (0.5, 0.5, CGPoint(x: -400, y: 0))] {
+      precondition(CaptureGeometry.pointer(x, y, in: negativeFrame) == expected)
+      let routed = RoutedPointerEvents.mouse(
+        .leftMouseDown, at: expected, window: routedWindow, frame: negativeFrame, clickCount: 1, pressure: 1)
+      precondition(routed?.location == expected)
+    }
+    let size = negativeFrame.size
+    let moved = negativeFrame.offsetBy(dx: 20, dy: 0)
+    let oldPoint = CaptureGeometry.pointer(0.5, 0.5, in: negativeFrame)!
+    precondition(moved.contains(oldPoint))
+    precondition(CaptureGeometry.verifiedFrame(ax: negativeFrame, live: moved, picture: size) == nil)
+    let verified = CaptureGeometry.verifiedFrame(ax: moved, live: moved, picture: size)!
+    precondition(verified != negativeFrame)
+    precondition(CaptureGeometry.pointer(0.5, 0.5, in: verified) == CGPoint(x: -380, y: 0))
+    precondition(CaptureGeometry.verifiedFrame(ax: moved, live: moved, picture: .zero) == nil)
+
+    let content = CGRect(origin: .zero, size: size)
+    let ticks = mach_absolute_time()
+    let stamp = CaptureGeometry.pictureStamp(
+      displayTime: ticks, screen: negativeFrame, content: content, expected: size)
+    precondition(stamp > 0)
+    precondition(CaptureGeometry.pictureStamp(
+      displayTime: ticks, screen: nil, content: nil, expected: size) == 0)
+    precondition(CaptureGeometry.pictureStamp(
+      displayTime: nil, screen: negativeFrame, content: content, expected: size) == 0)
+    precondition(CaptureGeometry.pictureStamp(
+      displayTime: ticks, screen: negativeFrame, content: content, expected: .init(width: 400, height: 200)) == 0)
+    precondition(CaptureGeometry.pictureStamp(
+      displayTime: ticks, screen: nil, content: content.offsetBy(dx: 0, dy: 20), expected: size) == 0)
+    precondition(CaptureGeometry.pictureStamp(
+      displayTime: ticks, screen: nil, content: content, expected: size) == 0)
+    precondition(CaptureGeometry.pictureStamp(
+      displayTime: ticks, screen: nil, content: CGRect(x: 0, y: 0, width: 400, height: 200),
+      expected: size, contentScale: 0.5) == stamp)
+
+    // Only a real window number exercises AppKit's window-relative conversion.
+    let owned = NSWindow(contentRect: CGRect(x: 200, y: 100, width: 400, height: 300),
+                         styleMask: .borderless, backing: .buffered, defer: false)
+    let button = NSButton(frame: CGRect(x: 110, y: 70, width: 20, height: 20))
+    owned.contentView!.addSubview(button)
+    let target = CGRect(x: 200, y: primaryHeight - 400, width: 400, height: 300)
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+      let event = RoutedPointerEvents.mouse(
+        type, at: CGPoint(x: 320, y: primaryHeight - 180), window: CGWindowID(owned.windowNumber),
+        frame: target, clickCount: 1, pressure: 1)
+      guard let event, let mouse = NSEvent(cgEvent: event) else { preconditionFailure() }
+      precondition(mouse.window === owned && mouse.locationInWindow == CGPoint(x: 120, y: 80))
+      precondition(owned.contentView?.hitTest(mouse.locationInWindow) === button)
+    }
     print("PASS  AX window matching requires a unique verifiable identity")
   }
 
@@ -1010,6 +1157,33 @@ private enum AccessChecks {
       id: "A", revision: 9, sequence: 3, action: .click, focused: true, x: 0.25, y: 0.75)
     let clickCopy = try decode.decode(WindowControlEvent.self, from: codec.encode(click))
     precondition(clickCopy == click && clickCopy.clickCount == nil)
+    precondition(clickCopy.matchesPicture(since: 100))
+    var stamped = click
+    stamped.pictureSize = CGSize(width: 800, height: 450)
+    stamped.pictureMicros = 100
+    let decoded = try decode.decode(WindowControlEvent.self, from: codec.encode(stamped))
+    precondition(decoded == stamped && decoded.matchesPicture(since: 99))
+    precondition(!decoded.matchesPicture(since: 100) && !decoded.matchesPicture(since: 101))
+    stamped.pictureMicros = 0
+    precondition(!stamped.matchesPicture(since: 0))
+    stamped.pictureMicros = nil
+    precondition(!stamped.matchesPicture(since: 0))
+    let size = stamped.pictureSize!
+    let frame = CGRect(origin: .zero, size: size)
+    let before = mach_absolute_time()
+    let rebuilt = CaptureGeometry.hostMicros()
+    // Encode after the boundary with the original pre-resize displayTime.
+    stamped.pictureMicros = CaptureGeometry.pictureStamp(
+      displayTime: before, screen: frame, content: frame, expected: size)
+    precondition(!stamped.matchesPicture(since: rebuilt))
+    let fresh = mach_absolute_time()
+    stamped.pictureMicros = CaptureGeometry.pictureStamp(
+      displayTime: fresh, screen: frame, content: frame, expected: size)
+    precondition(stamped.matchesPicture(since: rebuilt))
+    let reconfigured = CaptureGeometry.hostMicros()
+    precondition(!stamped.matchesPicture(since: reconfigured))
+    stamped.pictureMicros = Int64.max
+    precondition(!stamped.matchesPicture(since: reconfigured))
     let doubleClick = WindowControlEvent(
       id: "A", revision: 9, sequence: 5, action: .click, focused: true, x: 0.25, y: 0.75,
       clickCount: 2)
@@ -1294,6 +1468,7 @@ private enum AccessChecks {
     guard let access = session.access, access.windows.first?.control == true else {
       preconditionFailure("Missing granted control access")
     }
+    let precedingStreamStamp = CaptureGeometry.hostMicros()
     session.activateControlForTesting(
       ScopedVideoRequest(id: "A", revision: access.revision, stream: 1))
     let encoder = JSONEncoder()
@@ -1321,7 +1496,23 @@ private enum AccessChecks {
     }
     let focusResult = try await send(event(.focus))
     precondition(focusResult.outcome == .applied)
-    let clickResult = try await send(event(.click, x: 0.5, y: 0.5))
+    sequence += 1
+    let otherWindow = WindowControlEvent(
+      id: "B", revision: access.revision, sequence: sequence, action: .click,
+      focused: true, x: 0.5, y: 0.5)
+    let mismatch = try await send(otherWindow)
+    precondition(mismatch.outcome == .denied && windows.events.isEmpty)
+    var stale = event(.click, x: 0.5, y: 0.5)
+    stale.pictureMicros = 0
+    let staleResult = try await send(stale)
+    precondition(staleResult.outcome == .paused && windows.events.isEmpty)
+    var preceding = event(.click, x: 0.5, y: 0.5)
+    preceding.pictureMicros = precedingStreamStamp
+    let precedingResult = try await send(preceding)
+    precondition(precedingResult.outcome == .paused && windows.events.isEmpty)
+    var current = event(.click, x: 0.5, y: 0.5)
+    current.pictureMicros = CaptureGeometry.hostMicros()
+    let clickResult = try await send(current)
     precondition(clickResult.outcome == .applied)
     let resizeResult = try await send(event(.resize, width: 800, height: 600))
     precondition(resizeResult.outcome == .applied)
@@ -1351,13 +1542,20 @@ private enum AccessChecks {
     let staleRevisionClick = try await send(event(.click, x: 0.5, y: 0.5, clickCount: 2))
     precondition(staleRevisionClick.outcome == .applied)
     precondition(windows.events.count == 5)
+    for action in [WindowControlAction.drag, .scrollUp, .scrollDown] {
+      var gesture = event(action, x: 0.25, y: 0.5, revision: bumped.revision)
+      if action == .drag { gesture.endX = 0.75; gesture.endY = 0.5 }
+      let response = try await send(gesture)
+      precondition(response.outcome == .applied)
+    }
+    precondition(windows.events.suffix(3).map(\.action) == [.drag, .scrollUp, .scrollDown])
     // Revoking control rejects events created under the previous grant.
     session.allowControl("A", allow: false)
     let (revokeRaw, _) = try await viewer.receive()
     precondition(revokeRaw == MessageKind.access.rawValue)
     let revokedClick = try await send(event(.click, x: 0.5, y: 0.5))
     precondition(revokedClick.outcome == .denied)
-    precondition(windows.events.count == 5)
+    precondition(windows.events.count == 8)
     print("PASS  control loopback applies click and resize, pauses without focus and rejects replays")
   }
 

@@ -26,6 +26,8 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   private var control = ViewerControlState()
   private var reconnecting = false
   private var zoom = ViewerZoom.automatic
+  private(set) var pictureMicros: Int64?
+  var pictureSize: CGSize? { geometryIsLive ? logicalSize : nil }
   private var logicalSize: CGSize?
   private var geometryIsLive = false
   private var hasPresented = false
@@ -100,8 +102,8 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
         }
       }
     }
-    decoder.onFrame = { [weak self] image, pts, _, epoch in
-      self?.present(image, pts: pts, epoch: epoch)
+    decoder.onFrame = { [weak self] image, pts, frame, epoch in
+      self?.present(image, pts: pts, epoch: epoch, micros: frame.sentMicros)
     }
   }
 
@@ -181,6 +183,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     reconnecting = true
     hasPresented = false
     geometryIsLive = false
+    pictureMicros = nil
     acknowledgedRemoteAspect = nil
     decoder.invalidate()
     surface.clear()
@@ -196,6 +199,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     reconnecting = true
     hasPresented = false
     geometryIsLive = false
+    pictureMicros = nil
     acknowledgedRemoteAspect = nil
     decoder.invalidate()
     surface.clear()
@@ -408,7 +412,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
 
   // MARK: - Presentation
 
-  private func present(_ image: CVImageBuffer, pts: CMTime, epoch: UInt64) {
+  private func present(_ image: CVImageBuffer, pts: CMTime, epoch: UInt64, micros: Int64) {
     guard let sample = sampleBuffer(image, pts: pts) else { return }
     let pixelSize = CGSize(
       width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
@@ -416,6 +420,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       guard let self, !self.closed, self.canPresent?() == true else { return }
       // Main owns session replacement and presentation; there is no queue hop here.
       guard self.decoder.canPresent(epoch) else { return }
+      self.pictureMicros = micros
       self.surface.enqueue(sample)
       let now = VideoStatistics.now()
       if self.measurements.recordEnqueue(at: now) {
@@ -968,7 +973,10 @@ nonisolated enum ViewerVideoLayout {
 final class VideoSurfaceView: NSView {
   private let display = AVSampleBufferDisplayLayer()
   private var dragStart: CGPoint?
-  var videoSize = CGSize.zero
+  private var gestureRect = CGRect.zero
+  var videoSize = CGSize.zero {
+    didSet { if oldValue != videoSize { dragStart = nil } }
+  }
   var onGesture: ((WindowControlAction, CGPoint, CGPoint?, Int) -> Void)?
 
   override var acceptsFirstResponder: Bool { true }
@@ -1029,11 +1037,12 @@ final class VideoSurfaceView: NSView {
 
   override func mouseDown(with event: NSEvent) {
     window?.makeFirstResponder(self)
+    gestureRect = imageRect
     dragStart = normalized(event)
   }
 
   override func mouseUp(with event: NSEvent) {
-    guard let start = dragStart, let end = normalized(event) else {
+    guard gestureRect == imageRect, let start = dragStart, let end = normalized(event) else {
       dragStart = nil
       return
     }

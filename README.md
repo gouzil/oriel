@@ -31,7 +31,7 @@ open build/Oriel.app
 
 观看期间，源机面板会显示正在观看的窗口数、画面档位、停止共享按钮，以及本机编码侧的帧率、HEVC 载荷码率和编码回调时延 p50。停止共享或撤权后，对应接收窗关闭；多窗口时其余窗口继续独立传输。
 
-窗口控制默认关闭；源机在「局域网设备」中明确批准某个窗口后，接收端可在投送窗口内点击、拖动、滚动、发送 `⌘F` 并拖动窗框同步源窗尺寸。自动缩放且接收窗口已聚焦时拖动窗框会同步源窗尺寸，源机拒绝改窗时恢复拖动前的尺寸与比例；手动缩放或未聚焦时拖动只缩放画面，不改源窗。接收窗口失去键盘焦点、源机撤销辅助功能、目标窗口被其他应用遮挡或不是源应用的焦点窗口时会自动降回只读并显示原因；Oriel 自己的面板或接收窗口遮挡源窗不算遮挡。
+窗口控制默认关闭；源机在「局域网设备」中明确批准某个窗口后，接收端可在投送窗口内点击、拖动、滚动、发送 `⌘F` 并拖动窗框同步源窗尺寸。自动缩放且接收窗口已聚焦时拖动窗框会同步源窗尺寸，源机拒绝改窗时恢复拖动前的尺寸与比例；手动缩放或未聚焦时拖动只缩放画面，不改源窗。接收窗口失去键盘焦点、源机撤销辅助功能、目标窗口最小化或身份验证失败时会自动降回只读并显示原因；后台或被遮挡时可定向点击已授权窗口，拖动和滚动仍要求源窗聚焦且操作点未被其他应用遮挡。
 
 ## 功能
 
@@ -56,7 +56,7 @@ experiments/      Fixed 单窗口生命周期与焦点投递实验样机
 ```
 
 - **控制通道**：一次双向认证的 QUIC 连接承载可靠的 TLV 控制流（握手、配对、授权快照、预览请求）。
-- **视频通道**：编码帧带 32 字节帧头（stream、帧序号、分片序号、帧长、发送时刻）切成 QUIC datagram 发送；可选追加一个 XOR parity datagram。接收端按 stream 独立保留最新一帧，未收齐或被新帧取代的旧帧直接丢弃并分别计数。
+- **视频通道**：编码帧带 32 字节帧头（stream、帧序号、分片序号、帧长、源端画面时间）切成 QUIC datagram 发送；可选追加一个 XOR parity datagram。接收端按 stream 独立保留最新一帧，未收齐或被新帧取代的旧帧直接丢弃并分别计数。
 - **身份与信任**：两台 Mac 分别在钥匙串保存本机身份、对端 SHA-256 公钥指纹、授权方向和按设备划分的观看许可。配对后的每次连接都验证 TLS 私钥持有证明与已保存的指纹。
 
 ## 安全与隐私
@@ -84,6 +84,8 @@ build/access-checks --check-source-inventory
 build/access-checks --check-capture-geometry
 build/access-checks --check-viewer-layout
 build/access-checks --check-ax-window-match
+build/access-checks --check-open-click
+build/access-checks --check-covered-click  # 非激活测试面板，手工分发，无系统注入
 build/access-checks --check-scoped-video-schema
 build/access-checks --check-scoped-video-compatibility
 build/access-checks --check-video-loopback

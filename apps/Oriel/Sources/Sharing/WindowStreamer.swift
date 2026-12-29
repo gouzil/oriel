@@ -117,6 +117,10 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   // Capture samples, encoder lifetime and active profile are serial.
   private var stopped = false
   private var profile: (fps: Int, bitrate: Int)
+  @MainActor private(set) var geometryStartMicros = CaptureGeometry.hostMicros()
+  // sampleQueue owns this copy while the main actor observes window changes.
+  private var expectedPixels: CGSize?
+  private var expectedSize: CGSize
   private var captureSize: CGSize
   // SCStream, the pending start, timers and configuration updates are
   // main-actor owned.
@@ -150,6 +154,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     self.profile = quality.profile(active: AutoQualityPolicy.ownerIsActive(
       frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
       ownerPID: ownerPID))
+    self.expectedSize = window.frame.size
     self.captureSize = window.frame.size
     super.init()
   }
@@ -165,7 +170,10 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       width: configuration.width, height: configuration.height, profile: profile, send: send,
       onEncoded: { [weak self] millis, byteCount in self?.record(millis, byteCount) })
     guard encoder.isAvailable else { throw SharingError.encoderUnavailable }
-    sampleQueue.sync { self.encoder = encoder }
+    sampleQueue.sync {
+      self.expectedPixels = CGSize(width: configuration.width, height: configuration.height)
+      self.encoder = encoder
+    }
     do {
       try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
       try await stream.startCapture()
@@ -232,8 +240,10 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     let size = CGSize(width: width, height: height)
     guard abs(size.width - captureSize.width) >= 1 || abs(size.height - captureSize.height) >= 1
     else { return }
+    geometryStartMicros = CaptureGeometry.hostMicros()
     captureSize = size
     sampleQueue.async { [self] in
+      expectedSize = size
       encoder?.invalidate()
       encoder = nil
     }
@@ -244,6 +254,7 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   /// ScreenCaptureKit never receives concurrent updates.
   @MainActor private func scheduleResizeConfiguration() {
     guard stream != nil else { return }
+    geometryStartMicros = CaptureGeometry.hostMicros()
     configurationGeneration &+= 1
     let generation = configurationGeneration
     let previous = configurationTask
@@ -254,6 +265,9 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       else { return false }
       let fps = self.sampleQueue.sync { self.profile.fps }
       let configuration = self.makeConfiguration(fps: fps)
+      self.geometryStartMicros = CaptureGeometry.hostMicros()
+      let pixels = CGSize(width: configuration.width, height: configuration.height)
+      self.sampleQueue.sync { self.expectedPixels = pixels }
       guard (try? await stream.updateConfiguration(configuration)) != nil else { return false }
       self.onGeometry(self.currentGeometry())
       return true
@@ -327,7 +341,8 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     configuration.showsCursor = false
     configuration.ignoreShadowsSingleWindow = true
     configuration.scalesToFit = true
-    configuration.preservesAspectRatio = true
+    // The viewer already aspect-fits the video. Avoid a second inset during resize.
+    configuration.preservesAspectRatio = false
     configuration.capturesAudio = false
     if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
     return configuration
@@ -367,7 +382,21 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       encoder = created
       DispatchQueue.main.async { [weak self] in self?.applyNextQuality() }
     }
-    encoder?.encode(buffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    // Keep video flowing during reconfiguration, but mark mismatched pictures
+    // as predating the resize even if VT completes them after the new frame.
+    let screen = (attachments.first?[.screenRect] as? NSDictionary).flatMap {
+      CGRect(dictionaryRepresentation: $0)
+    }
+    let content = (attachments.first?[.contentRect] as? NSDictionary).flatMap {
+      CGRect(dictionaryRepresentation: $0)
+    }
+    let pixels = CGSize(width: width, height: height)
+    let stamp = CaptureGeometry.pictureStamp(
+      displayTime: pixels == expectedPixels ? attachments.first?[.displayTime] as? UInt64 : nil,
+      screen: screen, content: content, expected: expectedSize,
+      contentScale: attachments.first?[.contentScale] as? CGFloat)
+    encoder?.encode(buffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                    pictureMicros: stamp)
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -544,7 +573,7 @@ final class VideoEncoder {
     return true
   }
 
-  func encode(_ buffer: CVPixelBuffer, pts: CMTime) {
+  func encode(_ buffer: CVPixelBuffer, pts: CMTime, pictureMicros: Int64 = 0) {
     guard let session else { return }
     let started = VideoStatistics.now()
     frameIndex += 1
@@ -586,9 +615,8 @@ final class VideoEncoder {
           hasVCL: hasVCL, keyframe: keyframe, payloadBytes: data.count))
       }
       #endif
-      let micros = Int64(Date().timeIntervalSince1970 * 1_000_000)
       self.onEncoded(millis, data.count)
-      self.send(data, keyframe, micros)
+      self.send(data, keyframe, pictureMicros)
     }
     #if ORIEL_ENCODER_BENCHMARK
     var info = VTEncodeInfoFlags()
