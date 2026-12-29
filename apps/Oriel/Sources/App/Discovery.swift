@@ -22,6 +22,12 @@ final class Discovery: NSObject, ObservableObject, NetServiceDelegate, NetServic
   @Published private(set) var machines = [DiscoveredMac]()
   @Published private(set) var problem: String?
 
+  static func availableSources(
+    _ machines: [DiscoveredMac], peers: [String: PeerTrust]
+  ) -> [DiscoveredMac] {
+    machines.filter { peers[$0.id]?.canConnectToSource == true }
+  }
+
   private let browser = NetServiceBrowser()
   private let type: String
   private var publisher: NetService?

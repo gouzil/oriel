@@ -80,6 +80,15 @@ private enum PickerChecks {
     let oneSource = WindowCatalog(sources: [catalog.sources[0]])
     precondition(history.targets.compactMap(oneSource.window).map(\.origin.id) == [a.id])
     precondition(!history.hasUnavailableWindow(in: oneSource))
+    let before = history.targets
+    let other = WindowTarget(peerPin: b.id, windowID: entry.id)
+    precondition(history.select(other, in: oneSource) == nil)
+    precondition(history.select(other, in: WindowCatalog()) == nil)
+    precondition(history.targets == before)
+    let revoked = WindowCatalog(sources: [catalog.sources[0], makeSource(b, [])])
+    precondition(history.hasUnavailableWindow(in: revoked))
+    precondition(history.select(other, in: revoked) == nil)
+    precondition(history.select(other, in: catalog)?.origin.id == b.id)
   }
 
   private static func checkPrivacy() throws {

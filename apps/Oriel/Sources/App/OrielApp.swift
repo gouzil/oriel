@@ -59,6 +59,11 @@ struct OrielApp: App {
   @PickerState private var pickerHistory = PickerHistory()
   @Environment(\.openWindow) private var openWindow
 
+  private func showDevices() {
+    openWindow(id: "devices")
+    NSApplication.shared.activate(ignoringOtherApps: true)
+  }
+
   var body: some Scene {
     Window("Oriel · 局域网设备", id: "devices") {
       Group {
@@ -82,22 +87,20 @@ struct OrielApp: App {
     ) {
       VStack(spacing: 0) {
         if let model = state.model {
-          LiveWindowPicker(model: model, history: $pickerHistory)
-        } else if let error = state.error {
-          Text(error).padding()
+          LiveWindowPicker(
+            model: model, discovery: state.discovery, openDevices: showDevices,
+            requestingMac: state.requestingMac, history: $pickerHistory)
         } else {
-          ProgressView("正在启动 Oriel").padding()
-        }
-        Divider()
-        HStack {
-          Button(state.requestingMac.map { "审批 \($0)…" } ?? "局域网设备…") {
-            openWindow(id: "devices")
-            NSApplication.shared.activate(ignoringOtherApps: true)
+          if let error = state.error {
+            Text(error).padding()
+          } else {
+            ProgressView("正在启动 Oriel").padding()
           }
-          Spacer()
-          Button("退出 Oriel") { NSApplication.shared.terminate(nil) }
-        }.controlSize(.small).padding(10)
-      }.frame(width: 390, height: 475).task { await state.start() }
+          PickerFooter(requestingMac: state.requestingMac, showDevices: showDevices)
+        }
+      }.frame(width: 390, height: 420)
+      .background(Color(nsColor: .windowBackgroundColor))
+      .task { await state.start() }
     }.menuBarExtraStyle(.window)
   }
 }

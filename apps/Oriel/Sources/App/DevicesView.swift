@@ -7,7 +7,9 @@ struct DevicesView: View {
 
   var body: some View {
     Form {
-      if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.secondary) }
+      if model.phase != .reconnecting && !model.notice.isEmpty {
+        Text(model.notice).foregroundStyle(.secondary)
+      }
       if model.store.needsSave {
         Button("重试保存撤权") { model.retrySavingRestrictions() }
       }
@@ -87,15 +89,23 @@ struct DevicesView: View {
         }
       }
     case .hosting, .viewing:
-      LabeledContent("加密直连") {
-        Text(model.endpoints).font(.caption.monospaced()).textSelection(.enabled)
+      DisclosureGroup("连接详情") {
+        LabeledContent("加密直连") {
+          Text(model.endpoints).font(.caption.monospaced()).textSelection(.enabled)
+        }
       }
       if let host = model.host {
         SourceView(model: model, host: host)
       } else if let access = model.access {
         viewer(access)
       }
-      Button("结束连接") { model.end(.stopped) }
+      HStack {
+        Button("结束连接") { model.end(.stopped) }
+        if model.phase == .viewing {
+          Text("切换来源前请先结束连接，再从 Apps 选择附近已配对的 Mac。")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+      }
     }
   }
 
@@ -106,25 +116,27 @@ struct DevicesView: View {
       Text("等待源机允许查看窗口").foregroundStyle(.secondary)
     }
     if let watching = model.watchingTitle {
-      VStack(alignment: .leading, spacing: 4) {
-        HStack {
-          Label(watching, systemImage: "play.rectangle").lineLimit(1)
-          Spacer()
-          Button("停止观看") { model.stopWatching() }
-        }
-        if let problem = model.videoProblem {
-          Text(problem).foregroundStyle(.red)
-        } else if let control = model.controlStatus, control.isRealFailure {
-          Text(control.message).font(.caption).foregroundStyle(.secondary)
-        } else if let stats = model.videoStats {
+      HStack {
+        Label(watching, systemImage: "play.rectangle").lineLimit(1)
+        Spacer()
+        Button(model.watchedCount > 1 ? "全部停止" : "停止观看") { model.stopWatching() }
+      }
+      if let problem = model.videoProblem {
+        Text(problem).foregroundStyle(.red)
+      } else if let control = model.controlStatus, control.isRealFailure {
+        Text(control.message).font(.caption).foregroundStyle(.secondary)
+      } else if model.videoStats == nil {
+        Text("连接中…").foregroundStyle(.secondary)
+      }
+    }
+    if model.features.contains(.videoFEC) || model.videoStats != nil {
+      DisclosureGroup("观看统计与设置") {
+        if let stats = model.videoStats {
           Text(stats.summary).font(.caption).foregroundStyle(.secondary)
-        } else {
-          Text("连接中…").foregroundStyle(.secondary)
         }
         if model.features.contains(.videoFEC) {
           Toggle("弱网纠错（FEC，新窗口生效）", isOn: $model.videoFEC)
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            .toggleStyle(.switch).controlSize(.small)
         }
       }
     }
@@ -172,7 +184,7 @@ struct DevicesView: View {
           }
         }
         if authorized, model.isWatching(window: item.id) {
-          Text("在接收窗口中点击、拖动或滚动即可控制")
+          Text("接收窗口聚焦后可尝试后台点击。拖动和滚动需源窗聚焦且操作点无遮挡。")
             .font(.caption)
             .foregroundStyle(.secondary)
         }
@@ -244,14 +256,14 @@ private struct SourceView: View {
                     Text("对方可在接收窗口中操作此窗口")
                       .font(.caption)
                       .foregroundStyle(.secondary)
-                    Text("请保持该窗口在最前且未被遮挡；在源机点按该窗口可恢复焦点")
+                    Text("后台或遮挡时可尝试点击；拖动和滚动需源窗聚焦且操作点无遮挡。")
                       .font(.caption2)
                       .foregroundStyle(.secondary)
                   }
                 } else if shared.controlRequested && !shared.control {
                   VStack(alignment: .leading, spacing: 4) {
                     StatusPill(text: "对方请求控制", tint: .orange)
-                    Text("批准后请保持该窗口在最前且未被遮挡")
+                    Text("批准后可尝试后台点击。拖动和滚动需源窗聚焦且操作点无遮挡。")
                       .font(.caption2)
                       .foregroundStyle(.secondary)
                   }
@@ -302,7 +314,9 @@ private struct SourceView: View {
         } else if let control = host.controlStatus, control.outcome != .applied {
           Text(control.message).font(.caption).foregroundStyle(.secondary)
         } else if let stats = host.videoStats {
-          Text(stats.summary).font(.caption).foregroundStyle(.secondary)
+          DisclosureGroup("发送统计") {
+            Text(stats.summary).font(.caption).foregroundStyle(.secondary)
+          }
         } else {
           Text("正在发送画面…").foregroundStyle(.secondary)
         }

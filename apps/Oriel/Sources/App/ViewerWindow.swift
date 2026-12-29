@@ -3,9 +3,7 @@ import AppKit
 import CoreMedia
 import SwiftUI
 
-/// Native macOS window that shows the shared Fixed window. It is created when
-/// the person picks a window and only ordered on screen after the first picture
-/// decodes, so “连接中” is visible in the picker instead of an empty window.
+/// Show connection progress immediately, then size to the source on first decode.
 final class ViewerWindow: NSObject, NSWindowDelegate {
   let window: NSWindow
   private let surface = VideoSurfaceView()
@@ -77,7 +75,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       backing: .buffered, defer: false)
     super.init()
     window.title = "\(peer) · \(windowTitle)"
-    sourceLabel.stringValue = "来源 \(peer) · 只读"
+    sourceLabel.stringValue = "只读"
     window.isReleasedWhenClosed = false
     window.delegate = self
     window.titlebarAppearsTransparent = false
@@ -135,6 +133,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 
   private func applyControlState() {
+    statusLabel.isHidden = reconnecting
     applyControlLabel()
     applyControlButton()
   }
@@ -142,9 +141,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   private func applyControlLabel() {
     var state: String
     var failure = false
-    if reconnecting {
-      state = "正在重连"
-    } else if !control.authorized {
+    if !control.authorized {
       state = control.requested ? "只读 · 等待源机批准" : "只读"
     } else if let status = control.status, status.isRealFailure {
       let detail = status.readOnlyDetail
@@ -155,8 +152,9 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     } else {
       state = "可操作 · 点击此窗口激活"
     }
-    sourceLabel.stringValue = "来源 \(peer) · \(state)"
-    sourceLabel.toolTip = failure ? state : nil
+    sourceLabel.isHidden = reconnecting && !failure
+    sourceLabel.stringValue = state
+    sourceLabel.toolTip = state
     sourceLabel.textColor = failure ? .systemOrange : .secondaryLabelColor
   }
 
@@ -169,7 +167,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
       controlButton.isEnabled = true
       controlButton.isHidden = false
     } else if showWaiting {
-      controlButton.title = "等待源机批准"
+      controlButton.title = "待批准"
       controlButton.isEnabled = false
       controlButton.isHidden = false
     } else {
@@ -188,7 +186,6 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     decoder.invalidate()
     surface.clear()
     surface.videoSize = .zero
-    statusLabel.stringValue = "正在重连…"
     applyControlState()
     reconnectPanel.isHidden = false
     window.makeFirstResponder(surface)
@@ -196,18 +193,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
 
   func prepareForReconnect(selectedAt: UInt64) {
     measurements = ViewerVideoMeasurements(selectedAt: selectedAt)
-    reconnecting = true
-    hasPresented = false
-    geometryIsLive = false
-    pictureMicros = nil
-    acknowledgedRemoteAspect = nil
-    decoder.invalidate()
-    surface.clear()
-    surface.videoSize = .zero
-    statusLabel.stringValue = "正在重连…"
-    applyControlState()
-    reconnectPanel.isHidden = false
-    window.makeFirstResponder(surface)
+    beginReconnecting()
   }
 
   func receive(_ frame: ReceivedFrame) {
@@ -585,15 +571,17 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   private func publish(at now: UInt64) {
     guard let metrics = measurements.snapshot(at: now) else { return }
     onStats?(metrics)
-    statusLabel.stringValue = metrics.summary
+    guard !reconnecting else { return }
+    if statusLabel.stringValue != "观看中" { statusLabel.stringValue = "观看中" }
+    statusLabel.toolTip = metrics.summary
   }
   // MARK: - Content
 
   private func makeContent() -> NSView {
     let content = NSView()
-    let header = NSView()
-    header.wantsLayer = true
-    header.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    let header = NSVisualEffectView()
+    header.material = .titlebar
+    header.blendingMode = .withinWindow
 
     let badge = NSTextField(labelWithString: letter)
     badge.font = .systemFont(ofSize: 14, weight: .bold)
@@ -606,25 +594,30 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
 
     let name = NSTextField(labelWithString: "\(peer) · \(windowTitle)")
     name.font = .systemFont(ofSize: 13, weight: .semibold)
-    name.lineBreakMode = .byTruncatingTail
+    name.lineBreakMode = .byTruncatingMiddle
+    name.toolTip = name.stringValue
+    sourceLabel.lineBreakMode = .byTruncatingTail
     sourceLabel.font = .systemFont(ofSize: 11)
     sourceLabel.textColor = .secondaryLabelColor
     statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
     statusLabel.textColor = .secondaryLabelColor
     statusLabel.lineBreakMode = .byTruncatingTail
-    statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+    statusLabel.setContentCompressionResistancePriority(.init(200), for: .horizontal)
+    controlButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+    zoomButton.setAccessibilityLabel("画面缩放")
     controlButton.target = self
     controlButton.action = #selector(requestControl)
     controlButton.controlSize = .small
     controlButton.font = .systemFont(ofSize: 11)
     controlButton.setContentHuggingPriority(.required, for: .horizontal)
     controlButton.isHidden = true
-    let headerTrailing = NSStackView(views: [zoomButton, controlButton, statusLabel])
+    let headerTrailing = NSStackView(views: [statusLabel, controlButton, zoomButton])
     headerTrailing.orientation = .horizontal
     headerTrailing.alignment = .centerY
-    headerTrailing.spacing = 10
+    headerTrailing.spacing = 6
     headerTrailing.detachesHiddenViews = true
+    headerTrailing.setVisibilityPriority(.detachOnlyIfNecessary, for: statusLabel)
 
     let labels = NSStackView(views: [name, sourceLabel])
     labels.orientation = .vertical
