@@ -164,6 +164,18 @@ private enum AccessChecks {
     #endif
     if args.dropFirst() == ["--check-nearby-labels"] {
       checkNearbyLabels()
+      let first = try DiscoveredMac(
+        name: "Studio", certificate: LocalIdentity.generate().certificate, addresses: ["192.0.2.1:1"])
+      let second = try DiscoveredMac(
+        name: "Studio", certificate: LocalIdentity.generate().certificate, addresses: ["192.0.2.2:1"])
+      var peers = [first.id: PeerTrust(name: first.name, approvedViewer: true),
+                   second.id: PeerTrust(name: second.name, canConnectToSource: true)]
+      let both = [first, second]
+      precondition(Discovery.availableSources(both, peers: peers).map(\.id) == [second.id])
+      peers[first.id]?.canConnectToSource = true
+      precondition(Discovery.availableSources(both, peers: peers).count == 2)
+      peers.removeValue(forKey: second.id)
+      precondition(Discovery.availableSources([second], peers: peers).isEmpty)
       return
     }
     if args.dropFirst() == ["--check-keychain"] {
@@ -709,6 +721,33 @@ private enum AccessChecks {
         visibleFrame: windowVisible)
       return window
     }
+    // Inspect both reconnect paths without ordering the fixture window on screen.
+    let retry = viewer(CGSize(width: 260, height: 140), authorized: false, focused: false)
+    func visibleControls(_ view: NSView) -> [NSView] {
+      guard !view.isHidden else { return [] }
+      return [view] + view.subviews.flatMap { visibleControls($0) }
+    }
+    var retries = 0
+    var ends = 0
+    retry.onRetryReconnect = { retries += 1 }
+    retry.onEndReconnect = { ends += 1 }
+    retry.beginReconnecting()
+    for attempt in 0..<2 {
+      if attempt == 1 { retry.prepareForReconnect(selectedAt: 1) }
+      let controls = visibleControls(retry.window.contentView!)
+      let messages = controls.compactMap { ($0 as? NSTextField)?.stringValue }
+      precondition(messages.filter { $0.contains("重连") }.count == 1)
+      precondition(!messages.contains("连接中…"))
+      let buttons = controls.compactMap { $0 as? NSButton }
+      precondition(buttons.contains { $0.title == "立即重试" && $0.isEnabled })
+      precondition(buttons.contains { $0.title == "结束" && $0.isEnabled })
+      precondition(controls.contains { $0 is NSPopUpButton })
+      let action = attempt == 0 ? "立即重试" : "结束"
+      buttons.first(where: { $0.title == action })?.performClick(nil)
+    }
+    precondition(retries == 1 && ends == 1)
+    retry.close()
+
     func chrome(_ window: ViewerWindow) -> CGFloat {
       window.window.frame.height
         - window.window.contentRect(forFrameRect: window.window.frame).height
