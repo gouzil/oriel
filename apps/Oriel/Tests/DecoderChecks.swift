@@ -35,6 +35,7 @@ func require(_ s: @autoclosure () -> Bool, _ m: String) throws {
 final class Output {
   let lock = NSLock()
   var pictures: [(Data, Bool)] = []
+  var pictureTimes: [Int64] = []
   var frames: [UInt64] = []
 }
 func makeSamples(width: Int) throws -> (key: Data, inter: Data, image: CVPixelBuffer) {
@@ -44,8 +45,11 @@ func makeSamples(width: Int) throws -> (key: Data, inter: Data, image: CVPixelBu
   try require(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs, &raw) == noErr, "pixel buffer")
   guard let raw else { throw Failed.condition("no pixel buffer") }
   let out = Output()
-  let encoder = VideoEncoder(width: width, height: height, profile: (fps: 60, bitrate: 10_000_000), send: { b,k,_ in
-    out.lock.withLock { out.pictures.append((b,k)) }
+  let encoder = VideoEncoder(width: width, height: height, profile: (fps: 60, bitrate: 10_000_000), send: { b,k,stamp in
+    out.lock.withLock {
+      out.pictures.append((b,k))
+      out.pictureTimes.append(stamp)
+    }
   }, onEncoded: {_,_ in })
   try require(encoder.benchmarkReadback()["hardware"] == "hardware", "encoder must use hardware")
   for n in 0..<6 {
@@ -55,13 +59,15 @@ func makeSamples(width: Int) throws -> (key: Data, inter: Data, image: CVPixelBu
     try require(CVPixelBufferLockBaseAddress(raw, []) == noErr, "pixel lock")
     memset(CVPixelBufferGetBaseAddress(raw), Int32(15 + n * 3), CVPixelBufferGetBytesPerRow(raw)*height)
     CVPixelBufferUnlockBaseAddress(raw, [])
-    encoder.encode(raw, pts: CMTime(value: Int64(n), timescale: 60))
+    encoder.encode(raw, pts: CMTime(value: Int64(n), timescale: 60), pictureMicros: Int64(n))
     usleep(25_000)
   }
   encoder.invalidate()
   try require(encoder.benchmarkDrainStatus == 0, "fixture drain")
   let pictures = out.lock.withLock { out.pictures }
   try require(pictures.count == 6, "all six encoded fixture pictures")
+  try require(out.lock.withLock { out.pictureTimes.sorted() } == [0, 1, 2, 3, 4, 5],
+              "VT must preserve capture stamps including invalid geometry")
   guard let key = pictures.first(where: {$0.1})?.0, let inter = pictures.first(where: {!$0.1})?.0 else {
     throw Failed.condition("need key and nonkey")
   }

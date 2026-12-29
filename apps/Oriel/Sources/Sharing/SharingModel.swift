@@ -1353,7 +1353,9 @@ final class SharingModel: ObservableObject {
       id: session.id, revision: access.revision, sequence: sequence, action: action,
       focused: isFocused, x: start.map { Double($0.x) }, y: start.map { Double($0.y) },
       endX: end.map { Double($0.x) }, endY: end.map { Double($0.y) },
-      width: width, height: height, clickCount: clickCount)
+      width: width, height: height, clickCount: clickCount,
+      pictureSize: start != nil && action != .find ? session.window.pictureSize : nil,
+      pictureMicros: start != nil && action != .find ? (session.window.pictureMicros ?? 0) : nil)
     if action == .focus {
       sentFocus[session.stream] = isFocused
     }

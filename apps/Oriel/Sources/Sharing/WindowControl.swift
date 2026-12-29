@@ -24,6 +24,13 @@ struct WindowControlEvent: Codable, Equatable {
   var height: Double?
   /// Pointer click state (1 = single click, 2 = double click, ...).
   var clickCount: Int?
+  var pictureSize: CGSize?
+  var pictureMicros: Int64?
+
+  func matchesPicture(since start: Int64) -> Bool {
+    guard let pictureMicros else { return pictureSize == nil }  // Legacy receiver.
+    return pictureMicros > start && pictureMicros <= CaptureGeometry.hostMicros()
+  }
 }
 
 enum WindowControlOutcome: String, Codable {

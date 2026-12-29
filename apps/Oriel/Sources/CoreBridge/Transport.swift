@@ -83,8 +83,9 @@ final class ControlChannel {
   /// Copies one encoded HEVC picture into QUIC datagrams and returns the chunk
   /// count. Safe to call from the encoder callback thread.
   @discardableResult
-  func sendFrame(_ data: Data, keyframe: Bool, stream: UInt64, fec: Bool = false) throws -> UInt32 {
-    let sentMicros = Int64(Date().timeIntervalSince1970 * 1_000_000)
+  func sendFrame(_ data: Data, keyframe: Bool, stream: UInt64, fec: Bool = false,
+    sentMicros: Int64 = Int64(Date().timeIntervalSince1970 * 1_000_000)
+  ) throws -> UInt32 {
     if fec {
       return try link.sendFrameWithFec(
         stream: stream, frame: data, keyframe: keyframe, sentMicros: sentMicros, fec: true)

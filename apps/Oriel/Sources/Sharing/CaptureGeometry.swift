@@ -1,9 +1,46 @@
 import AppKit
 import CoreGraphics
+import CoreMedia
 
 /// Converts source window geometry into the even pixel dimensions expected by
 /// ScreenCaptureKit while preserving aspect ratio inside the capture limits.
 enum CaptureGeometry {
+  static func verifiedFrame(ax: CGRect?, live: CGRect?, picture: CGSize?) -> CGRect? {
+    guard let ax, ax == live, !ax.isEmpty, picture == nil || picture == ax.size else { return nil }
+    return ax
+  }
+
+  // SCStreamFrameInfo.displayTime and mach_absolute_time share the host clock.
+  static func hostMicros(_ ticks: UInt64 = mach_absolute_time()) -> Int64 {
+    CMTimeConvertScale(CMClockMakeHostTimeFromSystemUnits(ticks), timescale: 1_000_000,
+                       method: .roundTowardZero).value
+  }
+
+  static func pictureStamp(
+    displayTime: UInt64?, screen: CGRect?, content: CGRect?, expected: CGSize,
+    contentScale: CGFloat? = nil
+  ) -> Int64 {
+    guard let displayTime, displayTime > 0, displayTime <= mach_absolute_time(),
+      let content, !content.isEmpty, abs(content.minX) < 1, abs(content.minY) < 1
+    else { return 0 }
+    if let screen {
+      guard screen.size == expected else { return 0 }
+    } else {
+      // Some independent-window streams omit screenRect. Content is in surface points.
+      guard let scale = contentScale, scale.isFinite, scale > 0,
+        abs(content.width / scale - expected.width) < 1,
+        abs(content.height / scale - expected.height) < 1 else { return 0 }
+    }
+    return hostMicros(displayTime)
+  }
+
+  static func pointer(_ x: Double, _ y: Double, in frame: CGRect) -> CGPoint? {
+    guard frame.width >= 1, frame.height >= 1 else { return nil }
+    return CGPoint(
+      x: min(frame.maxX - 1, frame.minX + x * frame.width),
+      y: min(frame.maxY - 1, frame.minY + y * frame.height))
+  }
+
   static let maxPixels = CGSize(width: 2560, height: 1600)
   static let minPixels = CGSize(width: 320, height: 200)
 

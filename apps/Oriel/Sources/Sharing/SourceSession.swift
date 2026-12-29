@@ -17,6 +17,7 @@ final class SourceSession: ObservableObject {
   @MainActor
   private final class ActiveVideo {
     let request: ScopedVideoRequest
+    let openedMicros = CaptureGeometry.hostMicros()
     var gate: VideoSendGate?
     var startTask: Task<Void, Never>?
     var streamer: WindowStreamer?
@@ -391,6 +392,12 @@ final class SourceSession: ObservableObject {
         outcome: .denied, message: "控制动作与消息类型不一致"))
       return
     }
+    if !event.matchesPicture(since: video.streamer?.geometryStartMicros ?? video.openedMicros) {
+      try sendControlResult(WindowControlResult(
+        id: event.id, revision: event.revision, sequence: event.sequence,
+        outcome: .paused, message: "窗口尺寸已变化，请等待新画面"))
+      return
+    }
     let result = await source.performControl(event)
     try sendControlResult(result)
     if event.action == .resize, result.outcome == .applied,
@@ -499,11 +506,11 @@ final class SourceSession: ObservableObject {
       let supportsFEC = features.contains(.videoFEC)
       let streamer = WindowStreamer(
         window: window, quality: quality,
-        send: { data, keyframe, _ in
+        send: { data, keyframe, micros in
           gate.send(keyframe: keyframe) {
             _ = try? channel.sendFrame(
               data, keyframe: keyframe, stream: request.stream,
-              fec: request.fec == true && supportsFEC)
+              fec: request.fec == true && supportsFEC, sentMicros: micros)
           }
         },
         failed: { [weak self] message in
