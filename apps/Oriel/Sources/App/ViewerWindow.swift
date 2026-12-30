@@ -42,6 +42,9 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   var onFirstPicture: (() -> Void)?
   var onClose: (() -> Void)?
   var onStats: ((VideoMetrics) -> Void)?
+  var onPointerDown: (() -> Void)? {
+    didSet { surface.onPointerDown = onPointerDown }
+  }
   var onGesture: ((WindowControlAction, CGPoint, CGPoint?, Int) -> Void)?
   var onRequestControl: (() -> Void)?
   var onResize: ((CGSize) -> Void)?
@@ -128,12 +131,13 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 
   func updateControl(_ state: ViewerControlState) {
+    if state.authorized != control.authorized { surface.cancelGesture() }
     control = state
     applyControlState()
   }
 
   private func applyControlState() {
-    statusLabel.isHidden = reconnecting
+    statusLabel.isHidden = reconnecting || control.status?.isRealFailure == true
     applyControlLabel()
     applyControlButton()
   }
@@ -193,6 +197,8 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
 
   func prepareForReconnect(selectedAt: UInt64) {
     measurements = ViewerVideoMeasurements(selectedAt: selectedAt)
+    statusLabel.stringValue = "连接中…"
+    statusLabel.toolTip = nil
     beginReconnecting()
   }
 
@@ -570,9 +576,15 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
 
   private func publish(at now: UInt64) {
     guard let metrics = measurements.snapshot(at: now) else { return }
-    onStats?(metrics)
     guard !reconnecting else { return }
-    if statusLabel.stringValue != "观看中" { statusLabel.stringValue = "观看中" }
+    onStats?(metrics)
+    showMetrics(metrics)
+  }
+
+  private func showMetrics(_ metrics: VideoMetrics) {
+    guard case let .receiver(fps, first) = metrics else { return }
+    let rate = fps.map { String(format: "入队 %.0f fps", $0) } ?? "入队 — fps"
+    statusLabel.stringValue = rate + String(format: "\n首帧入队 %.0f ms", first)
     statusLabel.toolTip = metrics.summary
   }
   // MARK: - Content
@@ -599,11 +611,13 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     sourceLabel.lineBreakMode = .byTruncatingTail
     sourceLabel.font = .systemFont(ofSize: 11)
     sourceLabel.textColor = .secondaryLabelColor
+    statusLabel.maximumNumberOfLines = 2
+    statusLabel.alignment = .right
     statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
     statusLabel.textColor = .secondaryLabelColor
     statusLabel.lineBreakMode = .byTruncatingTail
 
-    statusLabel.setContentCompressionResistancePriority(.init(200), for: .horizontal)
+    statusLabel.setContentCompressionResistancePriority(.init(260), for: .horizontal)
     controlButton.setContentCompressionResistancePriority(.required, for: .horizontal)
     zoomButton.setAccessibilityLabel("画面缩放")
     controlButton.target = self
@@ -617,7 +631,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
     headerTrailing.alignment = .centerY
     headerTrailing.spacing = 6
     headerTrailing.detachesHiddenViews = true
-    headerTrailing.setVisibilityPriority(.detachOnlyIfNecessary, for: statusLabel)
+    headerTrailing.setVisibilityPriority(.mustHold, for: statusLabel)
 
     let labels = NSStackView(views: [name, sourceLabel])
     labels.orientation = .vertical
@@ -711,6 +725,10 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 
   var zoomForTesting: ViewerZoom { zoom }
+  var surfaceForTesting: VideoSurfaceView { surface }
+  var statsForTesting: NSTextField { statusLabel }
+  func showMetricsForTesting(_ metrics: VideoMetrics) { showMetrics(metrics) }
+  var controlLabelForTesting: String { sourceLabel.stringValue }
   #endif
 }
 
@@ -965,11 +983,14 @@ nonisolated enum ViewerVideoLayout {
 /// decoded, so the layer only presents them at the right size and scale.
 final class VideoSurfaceView: NSView {
   private let display = AVSampleBufferDisplayLayer()
+  private static let clickTolerance: CGFloat = 6
   private var dragStart: CGPoint?
+  private var exceededTolerance = false
   private var gestureRect = CGRect.zero
   var videoSize = CGSize.zero {
-    didSet { if oldValue != videoSize { dragStart = nil } }
+    didSet { if oldValue != videoSize { cancelGesture() } }
   }
+  var onPointerDown: (() -> Void)?
   var onGesture: ((WindowControlAction, CGPoint, CGPoint?, Int) -> Void)?
 
   override var acceptsFirstResponder: Bool { true }
@@ -1018,37 +1039,53 @@ final class VideoSurfaceView: NSView {
       x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
   }
 
-  private func normalized(_ event: NSEvent) -> CGPoint? {
-    let rect = imageRect
-    guard !rect.isEmpty else { return nil }
-    let point = convert(event.locationInWindow, from: nil)
-    guard rect.contains(point) else { return nil }
+  private func normalized(_ point: CGPoint, in rect: CGRect) -> CGPoint? {
+    guard !rect.isEmpty, rect.contains(point) else { return nil }
     return CGPoint(
       x: (point.x - rect.minX) / rect.width,
       y: (rect.maxY - point.y) / rect.height)
   }
 
+  func cancelGesture() {
+    dragStart = nil
+    exceededTolerance = false
+  }
+
   override func mouseDown(with event: NSEvent) {
+    cancelGesture()
     window?.makeFirstResponder(self)
     gestureRect = imageRect
-    dragStart = normalized(event)
+    let point = convert(event.locationInWindow, from: nil)
+    guard gestureRect.contains(point) else { return }
+    dragStart = point
+    onPointerDown?()
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard let press = dragStart, !exceededTolerance else { return }
+    let point = convert(event.locationInWindow, from: nil)
+    exceededTolerance = hypot(point.x - press.x, point.y - press.y) > Self.clickTolerance
   }
 
   override func mouseUp(with event: NSEvent) {
-    guard gestureRect == imageRect, let start = dragStart, let end = normalized(event) else {
-      dragStart = nil
+    guard let press = dragStart else { return }
+    let dragged = exceededTolerance
+    cancelGesture()
+    let release = convert(event.locationInWindow, from: nil)
+    guard gestureRect == imageRect,
+      let start = normalized(press, in: gestureRect), let end = normalized(release, in: gestureRect)
+    else { return }
+    if !dragged && hypot(release.x - press.x, release.y - press.y) <= Self.clickTolerance {
+      onGesture?(.click, start, nil, event.clickCount)
       return
     }
-    dragStart = nil
-    if hypot(end.x - start.x, end.y - start.y) < 0.012 {
-      onGesture?(.click, end, nil, event.clickCount)
-    } else {
-      onGesture?(.drag, start, end, 1)
-    }
+    onGesture?(.drag, start, end, 1)
   }
 
   override func scrollWheel(with event: NSEvent) {
-    guard event.scrollingDeltaY != 0, let point = normalized(event) else { return }
+    guard event.scrollingDeltaY != 0,
+      let point = normalized(convert(event.locationInWindow, from: nil), in: imageRect)
+    else { return }
     onGesture?(event.scrollingDeltaY > 0 ? .scrollUp : .scrollDown, point, nil, 1)
   }
 

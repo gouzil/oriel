@@ -128,6 +128,30 @@ enum ControlEventPolicy {
   }
 }
 
+struct ViewerControlFeedback {
+  private(set) var status: WindowControlResult?
+  private var ignoredThrough: UInt64 = 0
+
+  mutating func begin(after sequence: UInt64) {
+    ignoredThrough = max(ignoredThrough, sequence)
+    if let status, status.sequence != 0 { self.status = nil }
+  }
+
+  mutating func receive(_ result: WindowControlResult) -> Bool {
+    if result.sequence == 0 {
+      // Older sources periodically report availability even after a failed gesture.
+      if let status, status.sequence != 0, status.isRealFailure, !result.isRealFailure {
+        return false
+      }
+    } else {
+      guard result.sequence > ignoredThrough else { return false }
+      ignoredThrough = result.sequence
+    }
+    status = result
+    return true
+  }
+}
+
 enum ControlResultPolicy {
   /// An authorized window accepts results from the grant revision onward.
   /// Read-only availability statuses carry no grant and are informational.

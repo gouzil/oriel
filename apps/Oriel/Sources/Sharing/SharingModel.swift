@@ -54,13 +54,13 @@ final class SharingModel: ObservableObject {
     let title: String
     let stream: UInt64
     let window: ViewerWindow
+    var feedback = ViewerControlFeedback()
   }
   private var watched: [UInt64: WatchedViewer] = [:]
   private var pendingKeyframes: [UInt64: ReceivedFrame] = [:]
   private var videoDeadlines: [UInt64: Task<Void, Never>] = [:]
   private var viewerStatsByStream: [UInt64: VideoMetrics] = [:]
   private var viewerProblemsByStream: [UInt64: String] = [:]
-  private var controlStatusesByStream: [UInt64: WindowControlResult] = [:]
   private var nextControlSequence: UInt64 = 0
   // Last focus state sent to the source per stream, and the access revision
   // that granted control. Unrelated access revisions must not drop input.
@@ -533,6 +533,9 @@ final class SharingModel: ObservableObject {
       for (stream, session) in watched {
         guard let item = next.viewableWindows.first(where: { $0.id == session.id }) else { continue }
         let authorized = item.control && features.contains(.windowControl)
+        if authorized != (controlGrantRevisions[stream] != nil) {
+          watched[stream]?.feedback = ViewerControlFeedback()
+        }
         if authorized {
           if controlGrantRevisions[stream] == nil {
             controlGrantRevisions[stream] = next.revision
@@ -548,7 +551,6 @@ final class SharingModel: ObservableObject {
         }
         session.window.updateControl(viewerControlState(for: stream))
         if authorized, session.window.isFocused { sendFocus(true, stream: stream) }
-        if !authorized { controlStatusesByStream.removeValue(forKey: stream) }
       }
       syncWatchSummary()
     case (.viewer, .viewing, .preview):
@@ -759,7 +761,6 @@ final class SharingModel: ObservableObject {
     watched[stream] = WatchedViewer(id: id, title: title, stream: stream, window: viewer)
     viewerProblemsByStream.removeValue(forKey: stream)
     viewerStatsByStream.removeValue(forKey: stream)
-    controlStatusesByStream.removeValue(forKey: stream)
     sentFocus.removeValue(forKey: stream)
     controlGrantRevisions.removeValue(forKey: stream)
     pendingResizeSequences.removeValue(forKey: stream)
@@ -806,6 +807,10 @@ final class SharingModel: ObservableObject {
         self?.viewerStatsByStream[stream] = metrics
         self?.syncWatchSummary()
       }
+    }
+    viewer.onPointerDown = { [weak self] in
+      guard let self, self.controlAuthorized(for: stream) else { return }
+      self.beginOperation(stream: stream)
     }
     viewer.onGesture = { [weak self] action, start, end, clickCount in
       self?.sendControl(
@@ -866,7 +871,6 @@ final class SharingModel: ObservableObject {
     pendingKeyframes.removeValue(forKey: stream)
     viewerStatsByStream.removeValue(forKey: stream)
     viewerProblemsByStream.removeValue(forKey: stream)
-    controlStatusesByStream.removeValue(forKey: stream)
     sentFocus.removeValue(forKey: stream)
     controlGrantRevisions.removeValue(forKey: stream)
     pendingResizeSequences.removeValue(forKey: stream)
@@ -892,12 +896,26 @@ final class SharingModel: ObservableObject {
     watchingTitle = watched.count == 1 ? latest.title : "\(watched.count) 个窗口正在观看"
     viewerStats = viewerStatsByStream[latest.stream]
     viewerProblem = viewerProblemsByStream[latest.stream]
-    controlStatus = controlStatusesByStream[latest.stream]
+    controlStatus = latest.feedback.status
+  }
+
+  private func beginOperation(stream: UInt64) {
+    watched[stream]?.feedback.begin(after: nextControlSequence)
+    watched[stream]?.window.updateControl(viewerControlState(for: stream))
+    syncWatchSummary()
   }
 
   private func applyControlResult(_ result: WindowControlResult, stream: UInt64) {
     guard let session = watched[stream] else { return }
-    controlStatusesByStream[stream] = result
+    if pendingResizeSequences[stream] == result.sequence {
+      pendingResizeSequences.removeValue(forKey: stream)
+      if result.outcome == .applied, let width = result.width, let height = result.height {
+        session.window.applyRemoteSize(width: width, height: height)
+      } else {
+        session.window.restorePictureLayout()
+      }
+    }
+    guard watched[stream]?.feedback.receive(result) == true else { return }
     session.window.updateControl(viewerControlState(for: stream))
     if result.outcome == .denied {
       // A denied focus sync must be retried before the next gesture.
@@ -910,16 +928,6 @@ final class SharingModel: ObservableObject {
       // Re-sync before the next click instead of silently ignoring gestures.
       sentFocus[stream] = false
       sendFocus(true, stream: stream)
-    }
-    if pendingResizeSequences[stream] == result.sequence {
-      pendingResizeSequences.removeValue(forKey: stream)
-      if result.outcome == .applied, let width = result.width, let height = result.height {
-        session.window.applyRemoteSize(width: width, height: height)
-      } else {
-        // The source refused the resize (or the result was rejected): snap the
-        // window back to the picture instead of leaving black bars.
-        session.window.restorePictureLayout()
-      }
     }
     syncWatchSummary()
   }
@@ -966,7 +974,6 @@ final class SharingModel: ObservableObject {
       pendingKeyframes.removeValue(forKey: stream)
       viewerStatsByStream.removeValue(forKey: stream)
       viewerProblemsByStream.removeValue(forKey: stream)
-      controlStatusesByStream.removeValue(forKey: stream)
       _ = videoScope.acceptStop(connection: videoLink, stream: stream)
       reconnectWindows[session.id] = ReconnectWindow(title: session.title, window: session.window)
       session.window.onClose = nil
@@ -976,7 +983,6 @@ final class SharingModel: ObservableObject {
     pendingKeyframes.removeAll()
     viewerStatsByStream.removeAll()
     viewerProblemsByStream.removeAll()
-    controlStatusesByStream.removeAll()
     sentFocus.removeAll()
     controlGrantRevisions.removeAll()
     pendingResizeSequences.removeAll()
@@ -1155,7 +1161,6 @@ final class SharingModel: ObservableObject {
     pendingKeyframes.removeValue(forKey: stream)
     viewerStatsByStream.removeValue(forKey: stream)
     viewerProblemsByStream.removeValue(forKey: stream)
-    controlStatusesByStream.removeValue(forKey: stream)
     sentFocus.removeValue(forKey: stream)
     controlGrantRevisions.removeValue(forKey: stream)
     pendingResizeSequences.removeValue(forKey: stream)
@@ -1272,7 +1277,6 @@ final class SharingModel: ObservableObject {
     pendingKeyframes.removeAll()
     viewerStatsByStream.removeAll()
     viewerProblemsByStream.removeAll()
-    controlStatusesByStream.removeAll()
     sentFocus.removeAll()
     controlGrantRevisions.removeAll()
     pendingResizeSequences.removeAll()
@@ -1307,14 +1311,14 @@ final class SharingModel: ObservableObject {
     else {
       return ViewerControlState(
         authorized: authorized, requested: false, canRequest: false,
-        status: controlStatusesByStream[stream])
+        status: watched[stream]?.feedback.status)
     }
     let requested = item.controlRequested && !authorized
     let canRequest = !authorized && !requested
       && features.contains(.windowControl) && features.contains(.controlRequests)
     return ViewerControlState(
       authorized: authorized, requested: requested, canRequest: canRequest,
-      status: controlStatusesByStream[stream])
+      status: session.feedback.status)
   }
 
   private func sendFocus(_ focused: Bool, stream: UInt64? = nil) {
@@ -1347,6 +1351,7 @@ final class SharingModel: ObservableObject {
       try sendControlEvent(.focus, stream: session.stream, focused: true)
     }
     guard nextControlSequence < UInt64.max else { return }
+    if action != .focus { beginOperation(stream: session.stream) }
     nextControlSequence += 1
     let sequence = nextControlSequence
     let event = WindowControlEvent(

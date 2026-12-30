@@ -25,10 +25,17 @@ final class SourceSession: ObservableObject {
     var qualityStatus: String?
     var controlGate = WindowControlState()
     var lastReportedControl: WindowControlResult?
+    var lastAvailability: WindowControlAvailability?
     var lastGeometry: SourceVideoGeometry?
 
     init(_ request: ScopedVideoRequest) {
       self.request = request
+    }
+
+    func resetControl() {
+      controlGate.reset()
+      lastReportedControl = nil
+      lastAvailability = nil
     }
   }
 
@@ -144,6 +151,9 @@ final class SourceSession: ObservableObject {
         try? await Task.sleep(for: .seconds(1))
       }
     }
+    #if ORIEL_TESTING
+    guard startsControlPolling else { return }
+    #endif
     controlPolling = Task {
       while active && !Task.isCancelled {
         await pollControl()
@@ -189,11 +199,11 @@ final class SourceSession: ObservableObject {
     requested.formIntersection(ids)
     controlled.formIntersection(ids)
     if !permissions.accessibility { controlled.removeAll() }
-    controlGrantRevision = controlGrantRevision.filter { controlled.contains($0.key) }
-    for video in videos.values where !controlled.contains(video.request.id) {
-      video.controlGate.reset()
-      video.lastReportedControl = nil
+    for video in videos.values where controlGrantRevision[video.request.id] != nil
+      && !controlled.contains(video.request.id) {
+      video.resetControl()
     }
+    controlGrantRevision = controlGrantRevision.filter { controlled.contains($0.key) }
     let shares = visible.map {
       SharedWindow(
         window: $0, control: controlled.contains($0.id), controlRequested: requested.contains($0.id)
@@ -239,8 +249,7 @@ final class SourceSession: ObservableObject {
           requested.contains(id) else { return }
         controlled.insert(id)
         for video in videos.values where video.request.id == id {
-          video.controlGate.reset()
-          video.lastReportedControl = nil
+          video.resetControl()
         }
         syncVideoSummary()
         prepareWindowControl(id)
@@ -248,8 +257,7 @@ final class SourceSession: ObservableObject {
         controlled.remove(id)
         controlGrantRevision.removeValue(forKey: id)
         for video in videos.values where video.request.id == id {
-          video.controlGate.reset()
-          video.lastReportedControl = nil
+          video.resetControl()
         }
         syncVideoSummary()
       }
@@ -366,6 +374,8 @@ final class SourceSession: ObservableObject {
           revision: event.revision, grantRevision: controlGrantRevision[event.id]),
         videos[video.request.stream] === video
       else { return }
+      // A matching failure poll must still establish a recoverable availability status.
+      video.lastAvailability = availability == .available ? availability : nil
       let result: WindowControlResult
       switch availability {
       case .available:
@@ -419,6 +429,9 @@ final class SourceSession: ObservableObject {
   #if ORIEL_TESTING
   /// Accepts a scoped video request without ScreenCaptureKit or real frames.
   var acceptsSyntheticVideo = false
+  var startsControlPolling = true
+
+  func pollControlForTesting() async { await pollControl() }
 
   func activateControlForTesting(_ request: ScopedVideoRequest) {
     let video = ActiveVideo(request)
@@ -650,7 +663,10 @@ final class SourceSession: ObservableObject {
       outcome: .unavailable, message: error.localizedDescription)
     let targets = videos.values.filter { $0.request.id == id }
     let alreadyReported = !targets.isEmpty && targets.allSatisfy { $0.lastReportedControl == result }
-    for video in targets { video.lastReportedControl = result }
+    for video in targets {
+      video.lastReportedControl = result
+      video.lastAvailability = nil
+    }
     syncVideoSummary()
     guard !alreadyReported else { return }
     try? channel.send(.controlStatus, result)
@@ -671,15 +687,20 @@ final class SourceSession: ObservableObject {
     for video in Array(videos.values) {
       let request = video.request
       guard let shared = access.windows.first(where: { $0.id == request.id }) else { continue }
+      let previous = video.lastReportedControl
       let availability: WindowControlAvailability
       if shared.control {
         availability = await source.controlAvailability(request.id)
       } else {
         availability = await source.windowAvailability(request.id)
       }
-      guard videos[request.stream] === video, access.revision == self.access?.revision else {
+      guard active, videos[request.stream] === video, access.revision == self.access?.revision,
+        video.lastReportedControl == previous, video.lastAvailability != availability
+      else {
         continue
       }
+      // Polling tracks window availability independently of individual operations.
+      video.lastAvailability = availability
       let result: WindowControlResult
       switch availability {
       case .available:
@@ -702,11 +723,7 @@ final class SourceSession: ObservableObject {
           id: request.id, revision: access.revision, sequence: 0,
           outcome: .unavailable, message: message)
       }
-      let key = WindowControlResult(
-        id: result.id, revision: result.revision, sequence: 0,
-        outcome: result.outcome, message: result.message)
-      guard key != video.lastReportedControl else { continue }
-      video.lastReportedControl = key
+      video.lastReportedControl = result
       syncVideoSummary()
       try? channel.send(.controlStatus, result)
     }

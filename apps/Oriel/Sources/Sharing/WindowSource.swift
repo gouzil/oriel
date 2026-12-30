@@ -52,6 +52,61 @@ enum AXWindowMatcher {
   }
 }
 
+extension WindowControlAction {
+  var requiresSourceFocus: Bool {
+    switch self {
+    case .click, .scrollUp, .scrollDown: false
+    default: true
+    }
+  }
+}
+
+/// Search only the granted window when application hit testing returns a sibling.
+/// Reject overlapping candidates and incomplete searches.
+enum ScrollTarget {
+  static func unique<Node>(
+    in window: Node, at point: CGPoint, bounds: (Node) -> CGRect?,
+    isArea: (Node) -> Bool, children: (Node) -> [Node]?
+  ) -> Node? {
+    var pending = [window]
+    var match: Node?
+    for _ in 0..<256 {
+      guard let node = pending.popLast() else { return match }
+      if let frame = bounds(node), !frame.contains(point) { continue }
+      if isArea(node) {
+        guard match == nil, bounds(node)?.contains(point) == true else { return nil }
+        match = node
+      }
+      if let items = children(node) {
+        guard items.count <= 256 - pending.count else { return nil }
+        pending.append(contentsOf: items)
+      }
+    }
+    return nil
+  }
+}
+
+/// Decides whether the target is the first layer-0 window at a point in the
+/// on-screen window list. Oriel's own windows are ignored so its panel or
+/// viewer can overlap the shared window without counting as occlusion.
+enum WindowOcclusion {
+  static func isTop(
+    at point: CGPoint, window: CGWindowID, pid: pid_t, ownPID: pid_t,
+    rows: [[String: Any]]
+  ) -> Bool {
+    for row in rows {
+      guard (row[kCGWindowLayer as String] as? Int ?? 0) == 0,
+        let dictionary = row[kCGWindowBounds as String] as? NSDictionary,
+        let frame = CGRect(dictionaryRepresentation: dictionary),
+        frame.contains(point) else { continue }
+      if (row[kCGWindowOwnerPID as String] as? pid_t) == ownPID { continue }
+      return (row[kCGWindowNumber as String] as? CGWindowID) == window
+        && (row[kCGWindowOwnerPID as String] as? pid_t) == pid
+    }
+    return false
+  }
+}
+
 /// Roles whose primary activation is AXPress. Text fields, web areas and
 /// static content still use a routed pointer click so the caret and selection
 /// land at the clicked position instead of being activated at the end.
@@ -118,14 +173,15 @@ nonisolated enum RoutedPointerEvents {
   }
 
   static func scroll(
-    _ action: WindowControlAction, at point: CGPoint, window: CGWindowID
+    _ action: WindowControlAction, at point: CGPoint, window: CGWindowID, frame: CGRect
   ) -> CGEvent? {
-    guard let source = CGEventSource(stateID: .privateState),
+    guard frame.contains(point), let setLocal, let source = CGEventSource(stateID: .privateState),
       let event = CGEvent(
         scrollWheelEvent2Source: source, units: .line, wheelCount: 1,
         wheel1: action == .scrollUp ? 2 : -2, wheel2: 0, wheel3: 0)
     else { return nil }
     event.location = point
+    setLocal(event, CGPoint(x: point.x - frame.minX, y: point.y - frame.minY))
     // Scroll events accept the window number field but ignore the mouse
     // window-under-pointer fields, so field 51 is the routing value here.
     setWindow(event, window)
@@ -312,7 +368,7 @@ final class MacWindows: WindowSource {
       guard case .available = availability else {
         return result(event, availability)
       }
-      if event.action != .click && !focused(target) {
+      if event.action.requiresSourceFocus && !focused(target) {
         return result(event, .paused, "源机上的目标窗口未聚焦")
       }
       switch event.action {
@@ -412,6 +468,14 @@ final class MacWindows: WindowSource {
     return true
   }
 
+  private func owns(_ element: AXUIElement, target: ControlTarget) -> Bool {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(element, &pid) == .success, pid == target.pid,
+      let owner = axElement(element, kAXWindowAttribute), CFEqual(owner, target.witness)
+    else { return false }
+    return belongs(element, to: target.witness)
+  }
+
   private func click(_ event: WindowControlEvent, _ target: ControlTarget) -> WindowControlResult {
     guard let frame = gestureFrame(event, target) else {
       return result(event, .paused, "无法确认点击窗口或尺寸")
@@ -420,18 +484,11 @@ final class MacWindows: WindowSource {
       return result(event, .failed, "点击坐标无效")
     }
     let window = target.window.windowID
-    func owns(_ element: AXUIElement) -> Bool {
-      var pid: pid_t = 0
-      guard AXUIElementGetPid(element, &pid) == .success, pid == target.pid,
-        let owner = axElement(element, kAXWindowAttribute), CFEqual(owner, target.witness)
-      else { return false }
-      return belongs(element, to: target.witness)
-    }
-    if let element = element(at: point, in: target), owns(element),
+    if let element = element(at: point, in: target), owns(element, target: target),
       AXPressPolicy.isPressable(role(element)),
       actionNames(element).contains(kAXPressAction),
       bounds(element)?.contains(point) == true, event.clickCount ?? 1 == 1 {
-      guard owns(element), bounds(element)?.contains(point) == true,
+      guard owns(element, target: target), bounds(element)?.contains(point) == true,
         validGesture(event, target, frame: frame) else {
         return result(event, .paused, "无法确认按钮归属")
       }
@@ -479,22 +536,22 @@ final class MacWindows: WindowSource {
     guard let point = point(event.x, event.y, in: frame) else {
       return result(event, .failed, "滚动坐标无效")
     }
-    guard topWindow(at: point, matches: target) else {
-      return result(event, .paused, "源机上的目标窗口被遮挡")
+    func verify() -> Bool { validGesture(event, target, frame: frame) }
+    if let delivery = scroll(event, target, at: point, verify: verify) {
+      return delivery
     }
-    func verify() -> Bool {
-      topWindow(at: point, matches: target) && validGesture(event, target, frame: frame)
+    // A PID alone cannot distinguish a covering sibling from the granted window.
+    guard focused(target), topWindow(at: point, matches: target) else {
+      return result(event, .paused, "后台窗口无法确认可滚动区域或不支持定向滚动")
     }
-    if let delivery = scroll(target, at: point, action: event.action, verify: verify) {
-      return result(event, .applied, delivery)
-    }
-    guard
+    guard CGPreflightPostEventAccess(),
       postScroll(
-        event.action, at: point, window: target.window.windowID, pid: target.pid, verify: verify)
+        event.action, at: point, window: target.window.windowID, frame: frame, pid: target.pid,
+        verify: { verify() && focused(target) && topWindow(at: point, matches: target) })
     else {
-      return result(event, .failed, "无法生成滚动事件")
+      return result(event, .failed, "无法确认滚动目标或生成事件")
     }
-    return result(event, .applied, "已滚动")
+    return result(event, .applied, "已投递滚动")
   }
 
   private func find(_ event: WindowControlEvent, _ target: ControlTarget) -> WindowControlResult {
@@ -551,7 +608,7 @@ final class MacWindows: WindowSource {
 
   private func validGesture(_ event: WindowControlEvent, _ target: ControlTarget, frame: CGRect) -> Bool {
     guard permissions.accessibility, case .available = validate(target),
-      event.action == .click || focused(target) else { return false }
+      !event.action.requiresSourceFocus || focused(target) else { return false }
     return gestureFrame(event, target) == frame
   }
 
@@ -593,19 +650,8 @@ final class MacWindows: WindowSource {
     guard let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
       return false
     }
-    let ownPID = getpid()
-    for row in rows {
-      guard (row[kCGWindowLayer as String] as? Int ?? 0) == 0,
-        let dictionary = row[kCGWindowBounds as String] as? NSDictionary,
-        let frame = CGRect(dictionaryRepresentation: dictionary),
-        frame.contains(point) else { continue }
-      // Oriel's own panel or viewer can overlap the shared window; it is not
-      // another app's occlusion and a routed click still reaches the target.
-      if (row[kCGWindowOwnerPID as String] as? pid_t) == ownPID { continue }
-      return (row[kCGWindowNumber as String] as? CGWindowID) == target.window.windowID
-        && (row[kCGWindowOwnerPID as String] as? pid_t) == target.pid
-    }
-    return false
+    return WindowOcclusion.isTop(
+      at: point, window: target.window.windowID, pid: target.pid, ownPID: getpid(), rows: rows)
   }
 
   private func element(at point: CGPoint, in target: ControlTarget) -> AXUIElement? {
@@ -631,32 +677,42 @@ final class MacWindows: WindowSource {
     return (names as? [String]) ?? []
   }
 
-  private func scroll(_ target: ControlTarget, at point: CGPoint, action: WindowControlAction, verify: () -> Bool)
-    -> String?
-  {
-    // Scroll the area under the pointer rather than an unrelated sidebar.
-    let area =
-      element(at: point, in: target).flatMap { scrollArea(containing: $0, in: target.witness) }
-      ?? find(target.witness, where: { role($0) == kAXScrollAreaRole })
-    guard let area else { return nil }
-    let name = action == .scrollUp ? "AXScrollUpByPage" : "AXScrollDownByPage"
-    if actionNames(area).contains(name), verify(),
-      AXUIElementPerformAction(area, name as CFString) == .success {
-      return action == .scrollUp ? "已向上滚动" : "已向下滚动"
+  private func scroll(
+    _ event: WindowControlEvent, _ target: ControlTarget, at point: CGPoint, verify: () -> Bool
+  ) -> WindowControlResult? {
+    let action = event.action
+    let area: AXUIElement?
+    if let hit = element(at: point, in: target), owns(hit, target: target),
+      let enclosing = scrollArea(containing: hit, in: target.witness) {
+      area = enclosing
+    } else {
+      area = ScrollTarget.unique(
+        in: target.witness, at: point, bounds: bounds,
+        isArea: { role($0) == kAXScrollAreaRole },
+        children: { attribute($0, kAXChildrenAttribute) as? [AXUIElement] })
     }
-    guard
-      let bar = find(area, where: {
-        guard role($0) == kAXScrollBarRole else { return false }
-        return (attribute($0, kAXOrientationAttribute) as? String) == "AXVerticalOrientation"
-      }),
-      let current = attribute(bar, kAXValueAttribute) as? Double
-    else { return nil }
-    let next = min(1, max(0, current + (action == .scrollUp ? -0.15 : 0.15)))
-    guard
-      verify(), AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
-        == .success
-    else { return nil }
-    return action == .scrollUp ? "已向上滚动" : "已向下滚动"
+    guard let area else { return nil }
+    // A timeout can mean the app already scrolled. Never retry an attempted action.
+    let uncertain = result(event, .failed, "无法确认滚动响应")
+    func validArea() -> Bool {
+      owns(area, target: target) && bounds(area)?.contains(point) == true && verify()
+    }
+    let name = action == .scrollUp ? "AXScrollUpByPage" : "AXScrollDownByPage"
+    if actionNames(area).contains(name) {
+      guard validArea(), AXUIElementPerformAction(area, name as CFString) == .success else {
+        return uncertain
+      }
+    } else {
+      guard let bar = axElement(area, kAXVerticalScrollBarAttribute),
+        role(bar) == kAXScrollBarRole, owns(bar, target: target), belongs(bar, to: area),
+        let current = attribute(bar, kAXValueAttribute) as? Double, (0...1).contains(current)
+      else { return nil }
+      let next = min(1, max(0, current + (action == .scrollUp ? -0.15 : 0.15)))
+      guard validArea(),
+        AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
+          == .success else { return uncertain }
+    }
+    return result(event, .applied, action == .scrollUp ? "已向上滚动" : "已向下滚动")
   }
 
   private func scrollArea(containing element: AXUIElement, in window: AXUIElement) -> AXUIElement? {
@@ -666,18 +722,6 @@ final class MacWindows: WindowSource {
       if CFEqual(value, window) { return nil }
       if role(value) == kAXScrollAreaRole, belongs(value, to: window) { return value }
       current = axElement(value, kAXParentAttribute)
-    }
-    return nil
-  }
-
-  private func find(
-    _ element: AXUIElement, depth: Int = 0, where match: (AXUIElement) -> Bool
-  ) -> AXUIElement? {
-    if match(element) { return element }
-    guard depth < 14, let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement]
-    else { return nil }
-    for child in children {
-      if let hit = find(child, depth: depth + 1, where: match) { return hit }
     }
     return nil
   }
@@ -729,9 +773,9 @@ final class MacWindows: WindowSource {
   }
 
   private func postScroll(
-    _ action: WindowControlAction, at point: CGPoint, window: CGWindowID, pid: pid_t, verify: () -> Bool
+    _ action: WindowControlAction, at point: CGPoint, window: CGWindowID, frame: CGRect, pid: pid_t, verify: () -> Bool
   ) -> Bool {
-    guard let event = RoutedPointerEvents.scroll(action, at: point, window: window) else {
+    guard let event = RoutedPointerEvents.scroll(action, at: point, window: window, frame: frame) else {
       return false
     }
     guard verify() else { return false }
