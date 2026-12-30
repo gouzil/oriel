@@ -75,12 +75,31 @@ private final class FixtureControlWindows: WindowSource {
   func preview(_ id: String) async throws -> Data { Data("Synthetic \(id)".utf8) }
   func capture(_ id: String) async throws -> SCWindow { throw SharingError.unavailable }
   func prepareControl(_ id: String) async throws {}
-  func controlAvailability(_ id: String) async -> WindowControlAvailability { .available }
+  var availability: WindowControlAvailability = .available
+  var gestureOutcome: WindowControlOutcome = .applied
+  var gestureMessage = "已投递点击"
+  var blockAvailability = false
+  private(set) var availabilityEntered = false
+  private var availabilityContinuation: CheckedContinuation<Void, Never>?
+
+  func controlAvailability(_ id: String) async -> WindowControlAvailability {
+    let value = availability
+    if blockAvailability {
+      blockAvailability = false
+      availabilityEntered = true
+      await withCheckedContinuation { availabilityContinuation = $0 }
+    }
+    return value
+  }
+  func releaseAvailability() {
+    availabilityContinuation?.resume()
+    availabilityContinuation = nil
+  }
   func performControl(_ event: WindowControlEvent) async -> WindowControlResult {
     events.append(event)
     return WindowControlResult(
       id: event.id, revision: event.revision, sequence: event.sequence,
-      outcome: .applied, message: "已执行")
+      outcome: gestureOutcome, message: gestureMessage)
   }
 }
 
@@ -105,7 +124,6 @@ private final class FixtureUnavailableControlWindows: WindowSource {
       outcome: .unavailable, message: SharingError.windowMismatch.localizedDescription)
   }
 }
-
 /// Marks the start of an ordinary approval save, letting the test assert
 /// retirement precedes even a potentially slow write while the link survives.
 @MainActor
@@ -224,6 +242,14 @@ private enum AccessChecks {
     }
     if args.dropFirst() == ["--check-window-control-unavailable"] {
       try await checkWindowControlUnavailable()
+      return
+    }
+    if args.dropFirst() == ["--check-gesture-classification"] {
+      checkGestureClassification()
+      return
+    }
+    if args.dropFirst() == ["--check-window-occlusion"] {
+      checkWindowOcclusion()
       return
     }
     if args.dropFirst() == ["--check-scoped-video-gate"] {
@@ -902,6 +928,252 @@ private enum AccessChecks {
     print("PASS  viewer content size keeps picture aspect with an unscaled header")
   }
 
+  @MainActor private static func checkGestureClassification() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1200, height: 900),
+      styleMask: [.borderless], backing: .buffered, defer: false)
+    let surface = VideoSurfaceView(frame: NSRect(x: 0, y: 0, width: 1200, height: 900))
+    window.contentView = surface
+    var gestures: [(WindowControlAction, CGPoint, CGPoint?, Int)] = []
+    surface.onGesture = { action, start, end, count in
+      gestures.append((action, start, end, count))
+    }
+    func mouse(
+      _ type: NSEvent.EventType, _ point: CGPoint, clickCount: Int = 1, in owner: NSWindow? = nil
+    ) -> NSEvent {
+      NSEvent.mouseEvent(
+        with: type, location: point, modifierFlags: [], timestamp: 1,
+        windowNumber: (owner ?? window).windowNumber, context: nil, eventNumber: 0,
+        clickCount: clickCount, pressure: 1)!
+    }
+    func configure(_ size: CGSize, video: CGSize? = nil) {
+      window.setContentSize(size)
+      surface.frame = NSRect(origin: .zero, size: size)
+      surface.videoSize = video ?? size
+    }
+    func stroke(
+      _ size: CGSize, press: CGPoint, release: CGPoint, clickCount: Int = 1
+    ) -> [(WindowControlAction, CGPoint, CGPoint?, Int)] {
+      configure(size)
+      gestures.removeAll()
+      surface.mouseDown(with: mouse(.leftMouseDown, press, clickCount: clickCount))
+      precondition(gestures.isEmpty, "mouseDown must not emit a gesture")
+      surface.mouseUp(with: mouse(.leftMouseUp, release, clickCount: clickCount))
+      return gestures
+    }
+    func near(_ lhs: CGPoint, _ rhs: CGPoint) -> Bool {
+      abs(lhs.x - rhs.x) < 0.0005 && abs(lhs.y - rhs.y) < 0.0005
+    }
+    for size in [CGSize(width: 400, height: 300), CGSize(width: 720, height: 480),
+                 CGSize(width: 1200, height: 900)] {
+      let center = CGPoint(x: size.width / 2, y: size.height / 2)
+      for delta in [CGPoint(x: 5, y: 0), CGPoint(x: 0, y: 6), CGPoint(x: 4, y: 4)] {
+        let click = stroke(
+          size, press: center, release: CGPoint(x: center.x + delta.x, y: center.y + delta.y))
+        precondition(click.count == 1 && click[0].0 == .click && click[0].2 == nil)
+        precondition(near(click[0].1, CGPoint(x: 0.5, y: 0.5)))
+      }
+      let drag = stroke(size, press: center, release: CGPoint(x: center.x + 7, y: center.y))
+      precondition(drag.count == 1 && drag[0].0 == .drag)
+      precondition(near(drag[0].1, CGPoint(x: 0.5, y: 0.5)))
+      precondition(near(drag[0].2 ?? .zero, CGPoint(x: 0.5 + 7 / size.width, y: 0.5)))
+      let diagonal = stroke(
+        size, press: center, release: CGPoint(x: center.x + 5, y: center.y + 4))
+      precondition(diagonal.count == 1 && diagonal[0].0 == .drag)
+    }
+    configure(CGSize(width: 1200, height: 900), video: CGSize(width: 1600, height: 900))
+    gestures.removeAll()
+    let edge = CGPoint(x: 600, y: 114)
+    let margin = CGPoint(x: 600, y: 111)
+    surface.mouseDown(with: mouse(.leftMouseDown, margin))
+    surface.mouseUp(with: mouse(.leftMouseUp, edge))
+    surface.mouseDown(with: mouse(.leftMouseDown, edge))
+    surface.mouseUp(with: mouse(.leftMouseUp, margin))
+    precondition(gestures.isEmpty)
+    surface.mouseDown(with: mouse(.leftMouseDown, edge))
+    surface.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 603, y: 116)))
+    precondition(gestures.count == 1 && gestures[0].0 == .click)
+    precondition(near(gestures[0].1, CGPoint(x: 0.5, y: (787.5 - 114) / 675)))
+    // The right/bottom edge is outside the half-open image rect; just inside
+    // works, and a release without a press is ignored.
+    configure(CGSize(width: 400, height: 300))
+    gestures.removeAll()
+    surface.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 399.5, y: 299.5)))
+    surface.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 399.5, y: 299.5)))
+    precondition(gestures.count == 1 && gestures[0].0 == .click)
+    gestures.removeAll()
+    surface.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 400, y: 150)))
+    surface.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 400, y: 150)))
+    precondition(gestures.isEmpty)
+    gestures.removeAll()
+    surface.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 200, y: 150)))
+    precondition(gestures.isEmpty)
+    // A geometry change between press and release drops the gesture.
+    gestures.removeAll()
+    surface.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 200, y: 150)))
+    surface.videoSize = CGSize(width: 800, height: 600)
+    surface.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 200, y: 150)))
+    precondition(gestures.isEmpty)
+    // Double clicks keep their click count and still emit once.
+    let double = stroke(
+      CGSize(width: 400, height: 300), press: CGPoint(x: 200, y: 150),
+      release: CGPoint(x: 201, y: 150), clickCount: 2)
+    precondition(double.count == 1 && double[0].0 == .click && double[0].3 == 2)
+    // Scroll still emits one gesture at the pointer, only inside the picture.
+    final class FakeScroll: NSEvent {
+      var delta: CGFloat = -10
+      var point = NSPoint.zero
+      override var scrollingDeltaY: CGFloat { delta }
+      override var locationInWindow: NSPoint { point }
+    }
+    configure(CGSize(width: 1200, height: 900), video: CGSize(width: 1600, height: 900))
+    gestures.removeAll()
+    let scroll = FakeScroll()
+    scroll.point = NSPoint(x: 600, y: 450)
+    surface.scrollWheel(with: scroll)
+    precondition(gestures.count == 1 && gestures[0].0 == .scrollDown)
+    precondition(near(gestures[0].1, CGPoint(x: 0.5, y: 0.5)))
+    scroll.point = NSPoint(x: 600, y: 50)
+    gestures.removeAll()
+    surface.scrollWheel(with: scroll)
+    precondition(gestures.isEmpty)
+    scroll.point = NSPoint(x: 600, y: 450)
+    scroll.delta = 0
+    surface.scrollWheel(with: scroll)
+    precondition(gestures.isEmpty)
+    let viewer = ViewerWindow(peer: "Fixture", windowTitle: "Window", pin: "pin", selectedAt: 0)
+    defer { viewer.close() }
+    viewer.prepareForTesting(
+      logical: CGSize(width: 400, height: 300), zoom: .automatic, authorized: true, focused: true,
+      visibleFrame: NSRect(x: 0, y: 0, width: 1400, height: 900))
+    let picture = viewer.surfaceForTesting
+    picture.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+    picture.videoSize = CGSize(width: 800, height: 600)
+    let stats = viewer.statsForTesting
+    viewer.showMetricsForTesting(.receiver(enqueuedFPS: nil, firstEnqueueMillis: 125))
+    precondition(stats.stringValue == "入队 — fps\n首帧入队 125 ms")
+    viewer.showMetricsForTesting(.receiver(enqueuedFPS: 59.9, firstEnqueueMillis: 125))
+    precondition(stats.stringValue == "入队 60 fps\n首帧入队 125 ms")
+    precondition(stats.toolTip == "入队 60 fps · 点选至首帧入队 125 ms")
+    let original = viewer.window.frame
+    viewer.window.setContentSize(CGSize(width: 260, height: 200))
+    viewer.window.contentView?.layoutSubtreeIfNeeded()
+    precondition(!stats.isHidden && stats.frame.height >= 22 && stats.frame.width >= 72)
+    viewer.window.setFrame(original, display: false)
+    var feedback = ViewerControlFeedback()
+    func refresh(_ authorized: Bool = true) {
+      viewer.updateControl(ViewerControlState(authorized: authorized, status: feedback.status))
+    }
+    let blocked = WindowControlResult(
+      id: "A", revision: 1, sequence: 7, outcome: .paused, message: "源机上的目标窗口被遮挡")
+    precondition(feedback.receive(blocked))
+    refresh()
+    precondition(stats.isHidden && viewer.controlLabelForTesting.contains(blocked.message))
+    viewer.onPointerDown = {
+      feedback.begin(after: 7)
+      refresh()
+    }
+    gestures.removeAll()
+    viewer.onGesture = surface.onGesture
+    let press = CGPoint(x: 100, y: 75)
+    func pointer(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+      mouse(type, picture.convert(point, to: nil), in: viewer.window)
+    }
+    picture.mouseDown(with: pointer(.leftMouseDown, press))
+    precondition(!stats.isHidden)
+    precondition(gestures.isEmpty && viewer.controlLabelForTesting.hasPrefix("可操作"))
+    precondition(!feedback.receive(blocked))
+    refresh()
+    picture.mouseUp(with: pointer(.leftMouseUp, CGPoint(x: 103, y: 79)))
+    picture.mouseUp(with: pointer(.leftMouseUp, press))
+    precondition(gestures.count == 1 && gestures[0].0 == .click && gestures[0].3 == 1)
+    precondition(near(gestures[0].1, CGPoint(x: 0.25, y: 0.75)))
+    let target = CGRect(x: -900, y: 80, width: 800, height: 600)
+    precondition(CaptureGeometry.pointer(gestures[0].1.x, gestures[0].1.y, in: target)
+      == CGPoint(x: -700, y: 530))
+    let applied = WindowControlResult(
+      id: "A", revision: 1, sequence: 8, outcome: .applied, message: "已投递点击")
+    precondition(feedback.receive(applied) && !feedback.receive(blocked))
+    refresh()
+    precondition(viewer.controlLabelForTesting.hasPrefix("可操作"))
+    gestures.removeAll()
+    picture.mouseDown(with: pointer(.leftMouseDown, press))
+    picture.mouseDragged(with: pointer(.leftMouseDragged, CGPoint(x: 120, y: 75)))
+    precondition(gestures.isEmpty)
+    picture.mouseUp(with: pointer(.leftMouseUp, press))
+    precondition(gestures.count == 1 && gestures[0].0 == .drag)
+    gestures.removeAll()
+    picture.mouseDown(with: pointer(.leftMouseDown, press))
+    refresh(false)
+    precondition(viewer.controlLabelForTesting == "只读")
+    refresh()
+    picture.mouseUp(with: pointer(.leftMouseUp, press))
+    precondition(gestures.isEmpty)
+    print("PASS  gestures use view points, clear stale receipts on press and cancel on revocation")
+    viewer.prepareForReconnect(selectedAt: 1)
+    precondition(stats.isHidden && stats.toolTip == nil)
+  }
+
+  private static func checkWindowOcclusion() {
+    let target = CGWindowID(42)
+    let pid: pid_t = 100
+    let ownPID: pid_t = 200
+    let frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+    let point = CGPoint(x: 100, y: 100)
+    func row(
+      _ id: CGWindowID, _ owner: pid_t, _ rect: CGRect, layer: Int = 0
+    ) -> [String: Any] {
+      [
+        kCGWindowNumber as String: id,
+        kCGWindowOwnerPID as String: owner,
+        kCGWindowLayer as String: layer,
+        kCGWindowBounds as String: rect.dictionaryRepresentation,
+      ]
+    }
+    func top(_ rows: [[String: Any]], at point: CGPoint = point) -> Bool {
+      WindowOcclusion.isTop(
+        at: point, window: target, pid: pid, ownPID: ownPID, rows: rows)
+    }
+    precondition(top([row(target, pid, frame)]))
+    precondition(WindowControlAction.drag.requiresSourceFocus && WindowControlAction.find.requiresSourceFocus)
+    precondition(!WindowControlAction.scrollUp.requiresSourceFocus && !WindowControlAction.scrollDown.requiresSourceFocus)
+    // Cover and sibling occupy identical coordinates outside the granted subtree.
+    func receiver(_ children: [String], at location: CGPoint = point) -> String? {
+      ScrollTarget.unique(
+        in: "target", at: location, bounds: { $0 == "sidebar" ? CGRect(x: 0, y: 0, width: 10, height: 300) : frame },
+        isArea: { $0 != "target" }, children: { $0 == "target" ? children : [] })
+    }
+    precondition(receiver(["sidebar", "document"]) == "document")
+    precondition(receiver(["sidebar"]) == nil && receiver(["document", "overlay"]) == nil)
+    precondition(receiver(["document"], at: CGPoint(x: 400, y: 100)) == nil)
+    // A covering window above the target still blocks drag and PID fallback.
+    precondition(!top([row(7, 300, frame), row(target, pid, frame)]))
+    precondition(!top([row(target, pid, CGRect(x: 500, y: 0, width: 400, height: 300))]))
+    // Windows that do not cover the point, Oriel's own windows and non-zero
+    // layers do not count as occlusion.
+    precondition(
+      top([
+        row(7, 300, CGRect(x: 500, y: 0, width: 100, height: 100)),
+        row(target, pid, frame),
+      ]))
+    precondition(top([row(8, ownPID, frame), row(target, pid, frame)]))
+    precondition(top([row(9, 300, frame, layer: 3), row(target, pid, frame)]))
+    // The same window number owned by another process is not the target.
+    precondition(!top([row(target, 300, frame)]))
+    // A missing window list is treated as occluded.
+    precondition(!top([]))
+    // The first covering layer-0 window wins; a duplicate target behind another
+    // window does not.
+    precondition(top([row(target, pid, frame), row(7, 300, frame)]))
+    precondition(!top([row(7, 300, frame), row(target, pid, frame)]))
+    // Half-open bounds exclude the max edge, matching CGWindowList hit tests.
+    precondition(!top([row(target, pid, frame)], at: CGPoint(x: 400, y: 100)))
+    precondition(top([row(target, pid, frame)], at: CGPoint(x: 399.5, y: 299.5)))
+    print("PASS  covered scrolling selects a unique granted area, drag and PID fallback require visibility")
+  }
+
   @MainActor private static func checkCoveredClick(covered: Bool) {
     final class Panel: NSPanel {
       override var canBecomeKey: Bool { false }
@@ -951,7 +1223,24 @@ private enum AccessChecks {
       b.order(.above, relativeTo: a.windowNumber)
       precondition(b.isVisible && a.isVisible && b.frame == a.frame)
     }
+    final class Wheel: NSView {
+      var deltas: [CGFloat] = []
+      override func scrollWheel(with event: NSEvent) { deltas.append(event.scrollingDeltaY) }
+    }
+    let wheels = [a, b, c].map { panel in
+      let wheel = Wheel(frame: CGRect(x: 200, y: 140, width: 60, height: 60))
+      panel.contentView!.addSubview(wheel)
+      return wheel
+    }
     let cursor = NSEvent.mouseLocation
+    for action in [WindowControlAction.scrollUp, .scrollDown] {
+      guard let cg = RoutedPointerEvents.scroll(
+        action, at: CGPoint(x: 430, y: height - 270), window: CGWindowID(a.windowNumber),
+        frame: frame), let event = NSEvent(cgEvent: cg) else { preconditionFailure() }
+      precondition(event.window === a && event.locationInWindow == CGPoint(x: 230, y: 170))
+      app.sendEvent(event)
+    }
+    precondition(wheels[0].deltas == [2, -2] && wheels[1].deltas.isEmpty && wheels[2].deltas.isEmpty)
     dispatch(covered)
     precondition(target.hits == 1 && cover.hits == 0 && other.hits == 0)
     precondition(!app.isActive, "probe app activated")
@@ -1051,7 +1340,8 @@ private enum AccessChecks {
       NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
     guard
       let scroll = RoutedPointerEvents.scroll(
-        .scrollDown, at: CGPoint(x: 120, y: 80), window: routedWindow)
+        .scrollDown, at: CGPoint(x: 120, y: 80), window: routedWindow,
+        frame: CGRect(x: 10, y: 10, width: 500, height: 500))
     else { preconditionFailure("Unable to build a routed scroll event") }
     precondition(
       scroll.getIntegerValueField(RoutedPointerEvents.windowNumberField) == Int64(routedWindow))
@@ -1060,6 +1350,10 @@ private enum AccessChecks {
     precondition(scrollEvent?.type == .scrollWheel)
     precondition(scrollEvent?.windowNumber == Int(routedWindow))
     precondition(scrollEvent?.scrollingDeltaY == -2)
+    let up = RoutedPointerEvents.scroll(
+      .scrollUp, at: CGPoint(x: 120, y: 80), window: routedWindow,
+      frame: CGRect(x: 10, y: 10, width: 500, height: 500))
+    precondition(up.flatMap { NSEvent(cgEvent: $0) }?.scrollingDeltaY == 2)
     precondition(abs((scrollEvent?.locationInWindow.x ?? 0) - 120) < 0.01)
     precondition(abs((scrollEvent?.locationInWindow.y ?? 0) - (primaryHeight - 80)) < 0.01)
     guard
@@ -1297,6 +1591,35 @@ private enum AccessChecks {
     precondition(
       !ControlResultPolicy.needsFocusResync(
         focusPaused, viewerFocused: true, authorized: false, lastFocusSent: nil))
+    // A new operation supersedes an older receipt, but an older result cannot
+    // overwrite a newer one. A non-failure poll must not clear a real failure
+    // from the last operation; real availability failures still supersede it.
+    let occluded = WindowControlResult(
+      id: "A", revision: 5, sequence: 3, outcome: .paused,
+      message: "源机上的目标窗口被遮挡")
+    let pollAvailable = WindowControlResult(
+      id: "A", revision: 5, sequence: 0, outcome: .applied, message: "可操作")
+    let pollHidden = WindowControlResult(
+      id: "A", revision: 5, sequence: 0, outcome: .paused, message: "源窗口已隐藏")
+    let pollFocus = WindowControlResult(
+      id: "A", revision: 5, sequence: 0, outcome: .paused,
+      message: "只读 · 接收窗口未聚焦")
+    let click = WindowControlResult(
+      id: "A", revision: 5, sequence: 4, outcome: .applied, message: "已投递点击")
+    var feedback = ViewerControlFeedback()
+    precondition(feedback.receive(pollAvailable))
+    precondition(feedback.receive(occluded))
+    precondition(!feedback.receive(pollAvailable) && !feedback.receive(pollFocus))
+    precondition(feedback.status == occluded)
+    feedback.begin(after: 3)
+    precondition(feedback.status == nil && !feedback.receive(occluded))
+    precondition(feedback.receive(click) && !feedback.receive(occluded))
+    precondition(feedback.status == click)
+    precondition(feedback.receive(pollHidden))
+    feedback.begin(after: 4)
+    precondition(feedback.status == pollHidden && !feedback.receive(occluded))
+    precondition(feedback.receive(pollAvailable))
+    precondition(feedback.status == pollAvailable && !feedback.receive(occluded))
     print("PASS  control events reject replays and stay read-only without receiver focus")
   }
 
@@ -1491,6 +1814,7 @@ private enum AccessChecks {
       channel: source, features: [.scopedWindowVideo, .windowControl, .controlRequests],
       store: sourceStore, source: windows
     ) { error in preconditionFailure("Unexpected control source failure: \(error)") }
+    session.startsControlPolling = false
     defer { session.stop() }
     try session.start()
     for _ in 0..<2 {
@@ -1512,12 +1836,16 @@ private enum AccessChecks {
       ScopedVideoRequest(id: "A", revision: access.revision, stream: 1))
     let encoder = JSONEncoder()
     let decoder = JSONDecoder()
+    var statuses: [WindowControlResult] = []
     func send(_ event: WindowControlEvent) async throws -> WindowControlResult {
       try await session.receiveControl(
         event.action == .resize ? .resize : .input, body: encoder.encode(event))
       while true {
         let (raw, body) = try await viewer.receive()
-        if raw == MessageKind.controlStatus.rawValue { continue }
+        if raw == MessageKind.controlStatus.rawValue {
+          statuses.append(try decoder.decode(WindowControlResult.self, from: body))
+          continue
+        }
         precondition(raw == MessageKind.operationResult.rawValue)
         return try decoder.decode(WindowControlResult.self, from: body)
       }
@@ -1533,8 +1861,12 @@ private enum AccessChecks {
         id: "A", revision: revision ?? access.revision, sequence: sequence, action: action,
         focused: focused, x: x, y: y, width: width, height: height, clickCount: clickCount)
     }
+    await session.pollControlForTesting()
     let focusResult = try await send(event(.focus))
     precondition(focusResult.outcome == .applied)
+    precondition(statuses.count == 1 && statuses[0].isFocusPause)
+    statuses.removeAll()
+    await session.pollControlForTesting()
     sequence += 1
     let otherWindow = WindowControlEvent(
       id: "B", revision: access.revision, sequence: sequence, action: .click,
@@ -1588,14 +1920,51 @@ private enum AccessChecks {
       precondition(response.outcome == .applied)
     }
     precondition(windows.events.suffix(3).map(\.action) == [.drag, .scrollUp, .scrollDown])
+    precondition(statuses.isEmpty)
+    windows.gestureOutcome = .paused
+    windows.gestureMessage = "源机上的目标窗口被遮挡"
+    for action in [WindowControlAction.drag, .scrollDown] {
+      var gesture = event(action, x: 0.25, y: 0.5)
+      if action == .drag { gesture.endX = 0.75; gesture.endY = 0.5 }
+      let blocked = try await send(gesture)
+      precondition(blocked.isRealFailure && blocked.message == windows.gestureMessage)
+      await session.pollControlForTesting()
+      precondition(session.controlStatus == blocked)
+    }
+    windows.gestureOutcome = .applied
+    windows.gestureMessage = "已投递点击"
+    let nextClick = try await send(event(.click, x: 0.5, y: 0.5))
+    precondition(statuses.isEmpty && nextClick.outcome == .applied)
+    for _ in 0..<3 { await session.pollControlForTesting() }
+    precondition(session.controlStatus == nextClick)
+    windows.availability = .paused("源窗口已隐藏")
+    await session.pollControlForTesting()
+    precondition(session.controlStatus?.message == "源窗口已隐藏")
+    windows.availability = .available
+    await session.pollControlForTesting()
+    await session.pollControlForTesting()
+    let settled = try await send(event(.click, x: 0.5, y: 0.5))
+    precondition(settled.outcome == .applied && statuses.map(\.message) == ["源窗口已隐藏", "可操作"])
+    statuses.removeAll()
+    // Suspend a stale poll until after the newer receipt has been delivered.
+    windows.availability = .paused("源窗口已隐藏")
+    windows.blockAvailability = true
+    let pollTask = Task { await session.pollControlForTesting() }
+    while !windows.availabilityEntered { await Task.yield() }
+    let click = try await send(event(.click, x: 0.5, y: 0.5))
+    windows.availability = .available
+    windows.releaseAvailability()
+    await pollTask.value
+    precondition(click.outcome == .applied && session.controlStatus == click)
+    let delivered = windows.events.count
     // Revoking control rejects events created under the previous grant.
     session.allowControl("A", allow: false)
     let (revokeRaw, _) = try await viewer.receive()
     precondition(revokeRaw == MessageKind.access.rawValue)
     let revokedClick = try await send(event(.click, x: 0.5, y: 0.5))
     precondition(revokedClick.outcome == .denied)
-    precondition(windows.events.count == 8)
-    print("PASS  control loopback applies click and resize, pauses without focus and rejects replays")
+    precondition(windows.events.count == delivered && statuses.isEmpty)
+    print("PASS  control loopback reports availability changes, keeps failures and rejects stale polls, replays and revoked input")
   }
 
   // A granted window whose source cannot match its AX element must keep
@@ -1708,7 +2077,6 @@ private enum AccessChecks {
     precondition(legacy.access?.windows.first?.controlRequested == false)
     print("PASS  unavailable control keeps its real reason, revokes delivery and ignores legacy requests")
   }
-
   private static func checkScopedVideoCompatibility() {
     let legacy = SessionFeatures(rawValue: 1 << 10)
     precondition(SessionFeatures.supported.intersection([legacy, .jpegPreview]) == [.jpegPreview],
