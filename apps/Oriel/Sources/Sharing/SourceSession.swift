@@ -252,7 +252,6 @@ final class SourceSession: ObservableObject {
           video.resetControl()
         }
         syncVideoSummary()
-        prepareWindowControl(id)
       } else {
         controlled.remove(id)
         controlGrantRevision.removeValue(forKey: id)
@@ -266,6 +265,7 @@ final class SourceSession: ObservableObject {
       if allow {
         // The snapshot just sent carried the new grant revision.
         controlGrantRevision[id] = access?.revision ?? 0
+        prepareWindowControl(id)
       }
     } catch { failed(error) }
   }
@@ -446,32 +446,39 @@ final class SourceSession: ObservableObject {
   func requestVideo(_ request: ScopedVideoRequest) throws {
     guard active, features.contains(.scopedWindowVideo) else { return }
     try refreshAccess()
-    let target = WindowRequest(id: request.id, revision: request.revision)
-    guard sharedWindow(for: target) != nil, source.permissions.recording else {
+    guard let access, source.permissions.recording,
+      access.viewableWindows.contains(where: { $0.id == request.id }) else {
       try channel.send(.videoStarted, ScopedVideoStatus(
         id: request.id, stream: request.stream, ok: false,
-        message: SharingError.unavailable.localizedDescription))
+        message: "此窗口已关闭或未授权查看"))
       return
     }
-    if !features.contains(.multiWindow) {
-      stopAllVideos(notifyPeer: false)
-    } else {
-      for video in videos.values where video.request.id == request.id {
-        stopVideo(stream: video.request.stream, notifyPeer: false)
-      }
+    guard videoScope.canBegin(window: request.id, stream: request.stream) else {
+      try channel.send(.videoStarted, ScopedVideoStatus(
+        id: request.id, stream: request.stream, ok: false,
+        message: "视频流编号已使用或无效"))
+      return
     }
-    guard videoQuota.canAdd(active: videos.count) else {
+    let replacing = videos.filter {
+      !features.contains(.multiWindow) || $0.value.request.id == request.id
+    }.keys
+    guard videoQuota.canAdd(active: videos.count - replacing.count) else {
       try channel.send(.videoStarted, ScopedVideoStatus(
         id: request.id, stream: request.stream, ok: false,
         message: "此 Mac 最多同时共享 \(videoQuota.maxStreams) 个窗口"))
       return
     }
-    guard videoScope.begin(window: request.id, stream: request.stream) else {
+    guard request.revision == access.revision else {
+      // The updated snapshot was queued on this same ordered control link.
+      let canRetry = request.revision > 0 && request.revision < access.revision
       try channel.send(.videoStarted, ScopedVideoStatus(
         id: request.id, stream: request.stream, ok: false,
-        message: "stream 已使用或窗口授权已变化"))
+        message: canRetry ? "窗口授权列表已更新，请重新选择窗口" : "窗口授权版本无效",
+        retryRevision: canRetry ? access.revision : nil))
       return
     }
+    guard videoScope.begin(window: request.id, stream: request.stream) else { return }
+    for stream in replacing { stopVideo(stream: stream, notifyPeer: false) }
     #if ORIEL_TESTING
     if acceptsSyntheticVideo {
       videoProblem = nil
@@ -646,12 +653,13 @@ final class SourceSession: ObservableObject {
   }
 
   private func prepareWindowControl(_ id: String) {
+    guard let revision = controlGrantRevision[id] else { return }
     Task { [weak self] in
-      guard let self else { return }
+      guard let self, self.active, self.controlGrantRevision[id] == revision else { return }
       do {
         try await self.source.prepareControl(id)
       } catch {
-        guard self.active, self.controlled.contains(id) else { return }
+        guard self.active, self.controlGrantRevision[id] == revision else { return }
         self.reportControlFailure(id, error)
       }
     }

@@ -137,7 +137,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 
   private func applyControlState() {
-    statusLabel.isHidden = reconnecting || control.status?.isRealFailure == true
+    statusLabel.isHidden = reconnecting
     applyControlLabel()
     applyControlButton()
   }
@@ -196,7 +196,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 
   func prepareForReconnect(selectedAt: UInt64) {
-    measurements = ViewerVideoMeasurements(selectedAt: selectedAt)
+    measurements = ViewerVideoMeasurements(selectedAt: selectedAt, afterReconnect: true)
     statusLabel.stringValue = "连接中…"
     statusLabel.toolTip = nil
     beginReconnecting()
@@ -582,7 +582,7 @@ final class ViewerWindow: NSObject, NSWindowDelegate {
   }
 
   private func showMetrics(_ metrics: VideoMetrics) {
-    guard case let .receiver(fps, first) = metrics else { return }
+    guard case let .receiver(fps, first, _) = metrics else { return }
     let rate = fps.map { String(format: "入队 %.0f fps", $0) } ?? "入队 — fps"
     statusLabel.stringValue = rate + String(format: "\n首帧入队 %.0f ms", first)
     statusLabel.toolTip = metrics.summary

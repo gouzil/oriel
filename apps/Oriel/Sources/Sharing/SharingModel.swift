@@ -38,6 +38,7 @@ final class SharingModel: ObservableObject {
   @Published private(set) var watchedCount = 0
   @Published private(set) var viewerStats: VideoMetrics?
   @Published private(set) var viewerProblem: String?
+  @Published private(set) var windowVideoProblems: [WindowTarget: String] = [:]
   @Published private(set) var controlStatus: WindowControlResult?
   @Published var quality = VideoQuality.auto {
     didSet { host?.setVideoQuality(quality) }
@@ -50,17 +51,24 @@ final class SharingModel: ObservableObject {
   private var videoScope = ScopedVideoState(concurrent: true)
   private var nextStream: UInt64 = 0
   private struct WatchedViewer {
-    let id: String
     let title: String
-    let stream: UInt64
     let window: ViewerWindow
+    let request: ScopedVideoRequest
+    var retriedStart = false
+    var restoring = false
     var feedback = ViewerControlFeedback()
+    var id: String { request.id }
+    var stream: UInt64 { request.stream }
   }
   private var watched: [UInt64: WatchedViewer] = [:]
   private var pendingKeyframes: [UInt64: ReceivedFrame] = [:]
   private var videoDeadlines: [UInt64: Task<Void, Never>] = [:]
+  #if ORIEL_TESTING
+  var firstFrameTimeout = Duration.seconds(8)
+  #else
+  private let firstFrameTimeout = Duration.seconds(8)
+  #endif
   private var viewerStatsByStream: [UInt64: VideoMetrics] = [:]
-  private var viewerProblemsByStream: [UInt64: String] = [:]
   private var nextControlSequence: UInt64 = 0
   // Last focus state sent to the source per stream, and the access revision
   // that granted control. Unrelated access revisions must not drop input.
@@ -327,6 +335,7 @@ final class SharingModel: ObservableObject {
     channel?.stopVideo()
     receiverStarted = false
     viewerProblem = nil
+    windowVideoProblems.removeAll()
     access = nil
     preview = nil
     requestedPreview = nil
@@ -458,10 +467,9 @@ final class SharingModel: ObservableObject {
         if let frame = pendingKeyframes.removeValue(forKey: status.stream) {
           receiveVideo(frame, from: videoLink)
         }
-      } else {
-        viewerProblemsByStream[status.stream] = status.message
-        notice = status.message
-        stopViewer(stream: status.stream, notifySource: false)
+      } else if !retryViewerStart(session, after: status.retryRevision, on: link) {
+        recordVideoFailure(status.message, window: session.id)
+        stopViewer(stream: session.stream, notifySource: false)
       }
     case (.viewer, .viewing, .videoGeometry):
       let update = try decoder.decode(ScopedVideoGeometry.self, from: body)
@@ -473,7 +481,7 @@ final class SharingModel: ObservableObject {
       let stop = try decoder.decode(ScopedVideoStop.self, from: body)
       guard let session = watched[stop.stream], session.id == stop.id else { return }
       notice = stop.reason ?? "来源已停止共享"
-      if let reason = stop.reason { viewerProblemsByStream[stop.stream] = reason }
+      if let reason = stop.reason { recordVideoFailure(reason, window: session.id) }
       stopViewer(stream: stop.stream, notifySource: false)
     case (.viewer, .viewing, .access):
       let next = try decoder.decode(AccessSnapshot.self, from: body)
@@ -482,6 +490,9 @@ final class SharingModel: ObservableObject {
       requestedPreview = nil
       let grants = Set(next.viewableWindows.map(\.id))
       videoScope.replaceGrants(grants)
+      windowVideoProblems = windowVideoProblems.filter {
+        $0.key.peerPin == link.peerPin && grants.contains($0.key.windowID)
+      }
       if reconnectContext == nil { cancelDeadline() }
       if reconnectAwaitingAccess {
         let contextID = reconnectContext?.id
@@ -739,57 +750,90 @@ final class SharingModel: ObservableObject {
   }
 
   /// Starts watching one granted window. Nothing is presented before approval.
-  func watch(window id: String) {
+  func watch(window id: String, selectedAt: UInt64 = VideoStatistics.now()) {
     guard phase == .viewing, features.contains(.scopedWindowVideo),
           receiverStarted, let channel, let access, nextStream < UInt64.max,
           let entry = access.viewableWindows.first(where: { $0.id == id })
     else { return }
-    let selectedAt = VideoStatistics.now()
     guard !isWatching(window: id) else { return }
+    windowVideoProblems.removeValue(forKey: WindowTarget(peerPin: channel.peerPin, windowID: id))
     if !features.contains(.multiWindow) {
       retireViewer(notifySource: true)
     }
     guard phase == .viewing, self.channel === channel else { return }
     nextStream += 1
     let stream = nextStream
-    let connection = videoLink
     guard videoScope.begin(window: id, stream: stream) else { return }
     let title = "\(entry.window.application) · \(entry.window.windowTitle)"
     let viewer = ViewerWindow(
       peer: peerName, windowTitle: entry.window.windowTitle, pin: peerPin ?? "",
       selectedAt: selectedAt)
-    watched[stream] = WatchedViewer(id: id, title: title, stream: stream, window: viewer)
-    viewerProblemsByStream.removeValue(forKey: stream)
-    viewerStatsByStream.removeValue(forKey: stream)
-    sentFocus.removeValue(forKey: stream)
-    controlGrantRevisions.removeValue(forKey: stream)
-    pendingResizeSequences.removeValue(forKey: stream)
-    syncWatchSummary()
-    configureViewer(viewer, id: id, connection: connection, stream: stream)
-    viewer.show()
-    // show() reports focus; if that send failed and started reconnect, the
-    // viewer already lives in reconnectWindows and must not be started twice.
-    guard phase == .viewing, self.channel === channel, watched[stream] != nil else { return }
+    let session = WatchedViewer(
+      title: title, window: viewer,
+      request: scopedVideoRequest(id: id, revision: access.revision, stream: stream))
     do {
-      try channel.setVideoStreams(Array(watched.keys))
-      try channel.send(.videoStart, scopedVideoRequest(id: id, revision: access.revision, stream: stream))
-      if viewer.isFocused { try sendControlEvent(.focus, stream: stream, focused: true) }
-      videoDeadlines[stream]?.cancel()
-      videoDeadlines[stream] = Task { [weak self] in
-        do { try await Task.sleep(for: .seconds(8)) } catch { return }
-        guard !Task.isCancelled, let self, self.videoDeadlines[stream] != nil,
-          self.videoLink == connection, self.watched[stream] != nil
-        else { return }
-        self.notice = "等待窗口画面超时，可重新选择窗口"
-        self.viewerProblemsByStream[stream] = self.notice
-        self.stopViewer(stream: stream, notifySource: true)
-      }
+      try startViewer(session, on: channel)
+      viewer.show()
     } catch {
-      viewerProblemsByStream[stream] = error.localizedDescription
-      notice = error.localizedDescription
+      recordVideoFailure(error.localizedDescription, window: id)
       stopViewer(stream: stream, notifySource: false)
       failConnection(error.localizedDescription)
     }
+  }
+
+  private func startViewer(_ session: WatchedViewer, on channel: ControlChannel) throws {
+    let stream = session.stream
+    let connection = videoLink
+    watched[stream] = session
+    try channel.setVideoStreams(Array(watched.keys))
+    try channel.send(.videoStart, session.request)
+    configureViewer(session.window, id: session.id, connection: connection, stream: stream)
+    syncWatchSummary()
+    if session.window.isFocused { try sendControlEvent(.focus, stream: stream, focused: true) }
+    videoDeadlines[stream] = Task { [weak self, firstFrameTimeout] in
+      do { try await Task.sleep(for: firstFrameTimeout) } catch { return }
+      guard !Task.isCancelled, let self, self.videoDeadlines[stream] != nil,
+        self.videoLink == connection, let current = self.watched[stream] else { return }
+      if current.restoring {
+        self.beginViewerReconnect()
+      } else {
+        self.recordVideoFailure("等待窗口画面超时，可重新选择窗口", window: current.id)
+        self.stopViewer(stream: stream, notifySource: true)
+      }
+    }
+  }
+
+  private func retryViewerStart(
+    _ session: WatchedViewer, after revision: UInt64?, on channel: ControlChannel
+  ) -> Bool {
+    guard !session.retriedStart, let revision, revision > session.request.revision,
+      let access, access.revision >= revision,
+      access.viewableWindows.contains(where: { $0.id == session.id }),
+      nextStream < UInt64.max, self.channel === channel
+    else { return false }
+    nextStream += 1
+    guard videoScope.begin(window: session.id, stream: nextStream) else { return false }
+    _ = detachViewer(stream: session.stream)
+    let replacement = WatchedViewer(
+      title: session.title, window: session.window,
+      request: ScopedVideoRequest(
+        id: session.id, revision: access.revision, stream: nextStream, fec: session.request.fec),
+      retriedStart: true, restoring: session.restoring)
+    do {
+      try startViewer(replacement, on: channel)
+    } catch {
+      recordVideoFailure(error.localizedDescription, window: session.id)
+      stopViewer(stream: replacement.stream, notifySource: true)
+      failConnection(error.localizedDescription)
+    }
+    return true
+  }
+
+  private func recordVideoFailure(_ message: String, window id: String) {
+    if let pin = peerPin {
+      windowVideoProblems[WindowTarget(peerPin: pin, windowID: id)] = message
+    }
+    notice = message
   }
 
   private func configureViewer(
@@ -865,21 +909,32 @@ final class SharingModel: ObservableObject {
     session.window.activate()
   }
 
-  private func stopViewer(stream: UInt64, notifySource: Bool) {
-    guard let session = watched.removeValue(forKey: stream) else { return }
+  private func detachViewer(stream: UInt64) -> WatchedViewer? {
+    guard let session = watched.removeValue(forKey: stream) else { return nil }
     videoDeadlines.removeValue(forKey: stream)?.cancel()
     pendingKeyframes.removeValue(forKey: stream)
     viewerStatsByStream.removeValue(forKey: stream)
-    viewerProblemsByStream.removeValue(forKey: stream)
     sentFocus.removeValue(forKey: stream)
     controlGrantRevisions.removeValue(forKey: stream)
     pendingResizeSequences.removeValue(forKey: stream)
     _ = videoScope.acceptStop(connection: videoLink, stream: stream)
-    if notifySource {
-      try? channel?.send(.videoStop, ScopedVideoStop(id: session.id, stream: stream))
+    session.window.onClose = nil
+    session.window.onFocus = nil
+    return session
+  }
+
+  private func stopViewer(stream: UInt64, notifySource: Bool) {
+    guard let session = detachViewer(stream: stream) else { return }
+    if notifySource, let channel {
+      do {
+        try channel.send(.videoStop, ScopedVideoStop(id: session.id, stream: stream))
+      } catch {
+        // A stop that never entered the reliable queue must still release
+        // the source slot. Link teardown does that and reconnects remaining viewers.
+        channel.close()
+      }
     }
     try? channel?.setVideoStreams(Array(watched.keys))
-    session.window.onClose = nil
     session.window.close()
     syncWatchSummary()
   }
@@ -895,7 +950,6 @@ final class SharingModel: ObservableObject {
     }
     watchingTitle = watched.count == 1 ? latest.title : "\(watched.count) 个窗口正在观看"
     viewerStats = viewerStatsByStream[latest.stream]
-    viewerProblem = viewerProblemsByStream[latest.stream]
     controlStatus = latest.feedback.status
   }
 
@@ -973,7 +1027,6 @@ final class SharingModel: ObservableObject {
       videoDeadlines.removeValue(forKey: stream)?.cancel()
       pendingKeyframes.removeValue(forKey: stream)
       viewerStatsByStream.removeValue(forKey: stream)
-      viewerProblemsByStream.removeValue(forKey: stream)
       _ = videoScope.acceptStop(connection: videoLink, stream: stream)
       reconnectWindows[session.id] = ReconnectWindow(title: session.title, window: session.window)
       session.window.onClose = nil
@@ -982,7 +1035,6 @@ final class SharingModel: ObservableObject {
     videoDeadlines.removeAll()
     pendingKeyframes.removeAll()
     viewerStatsByStream.removeAll()
-    viewerProblemsByStream.removeAll()
     sentFocus.removeAll()
     controlGrantRevisions.removeAll()
     pendingResizeSequences.removeAll()
@@ -1149,7 +1201,6 @@ final class SharingModel: ObservableObject {
     let selectedAt = VideoStatistics.now()
     nextStream += 1
     let stream = nextStream
-    let connection = videoLink
     guard videoScope.begin(window: entry.id, stream: stream) else {
       failReconnectViewer("无法恢复原窗口授权")
       return false
@@ -1157,29 +1208,12 @@ final class SharingModel: ObservableObject {
     let title = "\(entry.application) · \(entry.windowTitle)"
     viewer.onClose = nil
     viewer.prepareForReconnect(selectedAt: selectedAt)
-    watched[stream] = WatchedViewer(id: entry.id, title: title, stream: stream, window: viewer)
-    pendingKeyframes.removeValue(forKey: stream)
-    viewerStatsByStream.removeValue(forKey: stream)
-    viewerProblemsByStream.removeValue(forKey: stream)
-    sentFocus.removeValue(forKey: stream)
-    controlGrantRevisions.removeValue(forKey: stream)
-    pendingResizeSequences.removeValue(forKey: stream)
-    configureViewer(viewer, id: entry.id, connection: connection, stream: stream)
-    syncWatchSummary()
+    let session = WatchedViewer(
+      title: title, window: viewer,
+      request: scopedVideoRequest(id: entry.id, revision: access.revision, stream: stream),
+      restoring: true)
     do {
-      try channel.setVideoStreams(Array(watched.keys))
-      try channel.send(
-        .videoStart,
-        scopedVideoRequest(id: entry.id, revision: access.revision, stream: stream))
-      if viewer.isFocused { try sendControlEvent(.focus, stream: stream, focused: true) }
-      videoDeadlines[stream]?.cancel()
-      videoDeadlines[stream] = Task { [weak self] in
-        do { try await Task.sleep(for: .seconds(8)) } catch { return }
-        guard !Task.isCancelled, let self, self.videoDeadlines[stream] != nil,
-          self.videoLink == connection, self.watched[stream] != nil
-        else { return }
-        self.beginViewerReconnect()
-      }
+      try startViewer(session, on: channel)
       return true
     } catch {
       // A failed focus/start send means the resumed link is gone. Start a new
@@ -1276,7 +1310,6 @@ final class SharingModel: ObservableObject {
     videoDeadlines.removeAll()
     pendingKeyframes.removeAll()
     viewerStatsByStream.removeAll()
-    viewerProblemsByStream.removeAll()
     sentFocus.removeAll()
     controlGrantRevisions.removeAll()
     pendingResizeSequences.removeAll()
@@ -1321,12 +1354,9 @@ final class SharingModel: ObservableObject {
       status: session.feedback.status)
   }
 
-  private func sendFocus(_ focused: Bool, stream: UInt64? = nil) {
-    guard let session = stream.flatMap({ watched[$0] }) ?? watched.values.max(by: { $0.stream < $1.stream }),
-      controlAuthorized(for: session.stream)
-    else { return }
+  private func sendFocus(_ focused: Bool, stream: UInt64) {
     do {
-      try sendControlEvent(.focus, stream: session.stream, focused: focused)
+      try sendControlEvent(.focus, stream: stream, focused: focused)
     } catch {
       failConnection("无法发送窗口控制 · \(error.localizedDescription)")
     }
@@ -1335,13 +1365,13 @@ final class SharingModel: ObservableObject {
   /// Sends a control event and lets the caller decide how a send failure is
   /// handled (for example restarting reconnect instead of clearing state).
   private func sendControlEvent(
-    _ action: WindowControlAction, stream: UInt64? = nil, focused: Bool? = nil,
+    _ action: WindowControlAction, stream: UInt64, focused: Bool? = nil,
     start: CGPoint? = nil, end: CGPoint? = nil,
     width: Double? = nil, height: Double? = nil,
     clickCount: Int? = nil
   ) throws {
-    guard let session = stream.flatMap({ watched[$0] }) ?? watched.values.max(by: { $0.stream < $1.stream }),
-      controlAuthorized(for: session.stream), let access, let channel else { return }
+    guard let session = watched[stream], controlAuthorized(for: stream),
+      let access, let channel else { return }
     let isFocused = focused ?? session.window.isFocused
     guard action == .focus || isFocused else { return }
     if action != .focus, isFocused, sentFocus[session.stream] != true {
@@ -1371,7 +1401,7 @@ final class SharingModel: ObservableObject {
   }
 
   private func sendControl(
-    _ action: WindowControlAction, stream: UInt64? = nil, focused: Bool? = nil,
+    _ action: WindowControlAction, stream: UInt64, focused: Bool? = nil,
     start: CGPoint? = nil, end: CGPoint? = nil,
     width: Double? = nil, height: Double? = nil,
     clickCount: Int? = nil

@@ -87,6 +87,10 @@ private struct QualityTarget: Equatable {
     fps = profile.fps
     bitrate = profile.bitrate
   }
+
+  var appliedStatus: String {
+    "已设置采集上限 \(fps) fps · 编码目标 \(bitrate / 1_000_000) Mbps"
+  }
 }
 
 /// Captures one window with ScreenCaptureKit and encodes HEVC with VideoToolbox.
@@ -162,12 +166,13 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   @MainActor func start() async throws {
     guard #available(macOS 14.2, *) else { throw SharingError.unavailable }
     guard !cancelled else { throw CancellationError() }
-    let fps = sampleQueue.sync { profile.fps }
-    let configuration = makeConfiguration(fps: fps)
+    let initial = sampleQueue.sync { profile }
+    // WindowSource resolved this frame against the live window before startup.
+    let configuration = makeConfiguration(fps: initial.fps, resolvedFrame: window.frame)
     let filter = SCContentFilter(desktopIndependentWindow: window)
     let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
     let encoder = VideoEncoder(
-      width: configuration.width, height: configuration.height, profile: profile, send: send,
+      width: configuration.width, height: configuration.height, profile: initial, send: send,
       onEncoded: { [weak self] millis, byteCount in self?.record(millis, byteCount) })
     guard encoder.isAvailable else { throw SharingError.encoderUnavailable }
     sampleQueue.sync {
@@ -194,7 +199,13 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
     self.stream = stream
     startTimer()
-    enqueueQuality(for: quality.profile(active: ownerIsActive))
+    let desired = quality.profile(active: ownerIsActive)
+    if QualityTarget(desired) == QualityTarget(initial) {
+      qualityQueue.cancel()
+      onQualityStatus(QualityTarget(initial).appliedStatus)
+    } else {
+      enqueueQuality(for: desired)
+    }
   }
 
   @MainActor func stop() {
@@ -316,15 +327,17 @@ final class WindowStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       self.qualityTask = nil
       if latest {
         self.onQualityStatus(applied
-          ? "已设置采集上限 \(target.fps) fps · 编码目标 \(target.bitrate / 1_000_000) Mbps"
+          ? target.appliedStatus
           : "档位未完全应用，实际参数可能仍为上一档")
       }
       self.applyNextQuality()
     }
   }
 
-  @MainActor private func makeConfiguration(fps: Int) -> SCStreamConfiguration {
-    let frame = liveWindowFrame() ?? window.frame
+  @MainActor private func makeConfiguration(
+    fps: Int, resolvedFrame: CGRect? = nil
+  ) -> SCStreamConfiguration {
+    let frame = resolvedFrame ?? liveWindowFrame() ?? window.frame
     let scale = CaptureGeometry.backingScale(for: frame)
     configuredBackingScale = scale
     let pixels = CaptureGeometry.pixelSize(windowPoints: captureSize, backingScale: scale)

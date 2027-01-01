@@ -22,7 +22,7 @@ enum VideoStatistics {
 /// A metric is labelled by its measuring endpoint, not shared wire timestamps.
 enum VideoMetrics: Equatable {
   case source(encodedFPS: Double, payloadMbps: Double, encodeMedianMillis: Double?)
-  case receiver(enqueuedFPS: Double?, firstEnqueueMillis: Double)
+  case receiver(enqueuedFPS: Double?, firstEnqueueMillis: Double, afterReconnect: Bool = false)
 
   var summary: String {
     let parts: [String]
@@ -31,9 +31,10 @@ enum VideoMetrics: Equatable {
       parts = [String(format: "编码 %.0f fps", fps),
                String(format: "编码载荷 %.1f Mbps", mbps)]
         + (median.map { [String(format: "编码 p50 %.0f ms", $0)] } ?? [])
-    case let .receiver(fps, firstEnqueueMillis):
+    case let .receiver(fps, firstEnqueueMillis, afterReconnect):
+      let start = afterReconnect ? "重连请求" : "点选"
       parts = (fps.map { [String(format: "入队 %.0f fps", $0)] } ?? [])
-        + [String(format: "点选至首帧入队 %.0f ms", firstEnqueueMillis)]
+        + [String(format: "\(start)至首帧入队 %.0f ms", firstEnqueueMillis)]
     }
     return parts.joined(separator: " · ")
   }
@@ -43,19 +44,23 @@ enum VideoMetrics: Equatable {
 /// presentation gate can be counted, and this does not prove it reached pixels.
 struct ViewerVideoMeasurements {
   let selectedAt: UInt64
+  private let afterReconnect: Bool
   private var firstEnqueueMillis: Double?
   private var sampleAt: UInt64?
   private var sampledFPS: Double?
   private var enqueued = 0
 
-  init(selectedAt: UInt64) {
+  init(selectedAt: UInt64, afterReconnect: Bool = false) {
     self.selectedAt = selectedAt
+    self.afterReconnect = afterReconnect
   }
 
   @discardableResult
   mutating func recordEnqueue(at now: UInt64) -> Bool {
-    enqueued += 1
-    guard firstEnqueueMillis == nil else { return false }
+    guard firstEnqueueMillis == nil else {
+      enqueued += 1
+      return false
+    }
     firstEnqueueMillis = VideoStatistics.seconds(from: selectedAt, to: now) * 1000
     sampleAt = now
     return true
@@ -69,6 +74,8 @@ struct ViewerVideoMeasurements {
       self.sampleAt = now
       enqueued = 0
     }
-    return .receiver(enqueuedFPS: sampledFPS, firstEnqueueMillis: firstEnqueueMillis)
+    return .receiver(
+      enqueuedFPS: sampledFPS, firstEnqueueMillis: firstEnqueueMillis,
+      afterReconnect: afterReconnect)
   }
 }

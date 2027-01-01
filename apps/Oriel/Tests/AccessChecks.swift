@@ -70,7 +70,7 @@ private final class FixtureControlWindows: WindowSource {
   private(set) var events: [WindowControlEvent] = []
 
   func windows() async throws -> [WindowEntry] {
-    [.init(id: "A", title: "Controlled fixture"), .init(id: "B", title: "Fixture B")]
+    [.init(id: "A", title: "Controlled fixture"), .init(id: "B", title: "Controlled fixture")]
   }
   func preview(_ id: String) async throws -> Data { Data("Synthetic \(id)".utf8) }
   func capture(_ id: String) async throws -> SCWindow { throw SharingError.unavailable }
@@ -202,6 +202,10 @@ private enum AccessChecks {
     }
     if args.dropFirst() == ["--check-video-loopback"] {
       try await checkOrdinaryVideoRequests()
+      return
+    }
+    if args.dropFirst() == ["--check-video-start-retry"] {
+      try await checkVideoStartRetry()
       return
     }
     if args.dropFirst() == ["--check-scoped-video-compatibility"] {
@@ -453,8 +457,8 @@ private enum AccessChecks {
                    "each approved scoped request reached the synthetic capture provider")
     }
     // An already-authorized B selection can race an unrelated A grant
-    // update. Report rejection for that request; the next click can retry
-    // using the updated access revision.
+    // update. The source reports the already published revision only for
+    // a legal stream and a window that is still granted.
     session.allowViewing("A", allow: false)
     let (updatedKind, updatedBody) = try await viewer.receive()
     precondition(updatedKind == MessageKind.access.rawValue)
@@ -464,13 +468,27 @@ private enum AccessChecks {
     let (rejectedKind, rejectedBody) = try await viewer.receive()
     precondition(rejectedKind == MessageKind.videoStarted.rawValue)
     let rejected = try JSONDecoder().decode(ScopedVideoStatus.self, from: rejectedBody)
-    precondition(rejected.stream == delayed.stream && !rejected.ok)
+    precondition(rejected.stream == delayed.stream && !rejected.ok
+                   && rejected.retryRevision == updated.revision)
     precondition(windows.captureWindows == ["A", "B"])
     try session.requestVideo(.init(id: "B", revision: updated.revision, stream: 4))
     let (retryKind, retryBody) = try await viewer.receive()
     precondition(retryKind == MessageKind.videoStarted.rawValue)
     let retried = try JSONDecoder().decode(ScopedVideoStatus.self, from: retryBody)
     precondition(retried.stream == 4 && retried.id == "B" && !retried.ok)
+    precondition(windows.captureWindows == ["A", "B", "B"])
+
+    for invalid in [
+      ScopedVideoRequest(id: "A", revision: access.revision, stream: 5),
+      ScopedVideoRequest(id: "B", revision: access.revision, stream: 4),
+      ScopedVideoRequest(id: "B", revision: updated.revision + 1, stream: 5),
+    ] {
+      try session.requestVideo(invalid)
+      let (kind, data) = try await viewer.receive()
+      precondition(kind == MessageKind.videoStarted.rawValue)
+      let reply = try JSONDecoder().decode(ScopedVideoStatus.self, from: data)
+      precondition(!reply.ok && reply.retryRevision == nil && reply.stream == invalid.stream)
+    }
     precondition(windows.captureWindows == ["A", "B", "B"])
 
     // Verify the production Swift/Rust bridge labels ordinary synthetic data
@@ -504,6 +522,115 @@ private enum AccessChecks {
     }
     precondition(protectedPicture.stream == 3 && protectedPicture.bytes == protected)
     print("PASS  approved windows stream concurrently and FEC preserves scoped pictures")
+  }
+
+  @MainActor private static func checkVideoStartRetry() async throws {
+    guard SessionFeatures.supported.contains(.scopedWindowVideo) else { return }
+    let identity = try LocalIdentity.generate()
+    let listener = try await LocalTransport(identity: identity, address: "[::1]:0")
+    defer { listener.stop() }
+    let target = try DiscoveredMac(
+      name: "Fixture", certificate: identity.certificate, addresses: ["[::1]:\(listener.port)"])
+    let store = try DeviceStore(data: nil) { _ in }
+    try store.update { $0[target.id] = PeerTrust(name: target.name, canConnectToSource: true) }
+    let viewer = SharingModel(name: "Fixture viewer", store: store, windows: FixtureVideoWindows())
+    // This peer exercises start responses without sending pictures.
+    viewer.firstFrameTimeout = .seconds(60)
+    try await viewer.start(address: "[::1]:0")
+    defer { viewer.stop() }
+    viewer.connect(target)
+    let link = try await listener.accept()
+    defer { link.close() }
+    let (kind, _) = try await link.receive()
+    precondition(kind == MessageKind.hello.rawValue)
+    try link.send(.helloAck, Hello(name: target.name, purpose: .resume, features: .supported))
+
+    func wait(_ message: String, until predicate: () -> Bool) async throws {
+      let deadline = ContinuousClock.now + .seconds(8)
+      while !predicate() {
+        precondition(ContinuousClock.now < deadline, message)
+        try await Task.sleep(for: .milliseconds(5))
+      }
+    }
+    func publish(_ revision: UInt64, cGranted: Bool = true) throws {
+      let ids = cGranted ? ["A", "B", "C"] : ["A", "B"]
+      try link.send(.access, AccessSnapshot(
+        permissions: Permissions(recording: true, accessibility: false),
+        windows: ids.map {
+          SharedWindow(window: .init(id: $0, title: $0), control: false, controlRequested: false)
+        }, revision: revision))
+    }
+    func start(_ id: String, revision: UInt64, stream: UInt64) async throws -> ScopedVideoRequest {
+      let (raw, body) = try await link.receive()
+      precondition(raw == MessageKind.videoStart.rawValue, "Expected start for \(id), received kind \(raw)")
+      let request = try JSONDecoder().decode(ScopedVideoRequest.self, from: body)
+      precondition(request.id == id && request.revision == revision && request.stream == stream)
+      return request
+    }
+    func reply(_ request: ScopedVideoRequest, retry: UInt64? = nil) throws {
+      try link.send(.videoStarted, ScopedVideoStatus(
+        id: request.id, stream: request.stream, ok: retry == nil,
+        message: "Fixture access revision changed", retryRevision: retry))
+    }
+    func stop(_ stream: UInt64) async throws {
+      let (raw, body) = try await link.receive()
+      precondition(raw == MessageKind.videoStop.rawValue)
+      let request = try JSONDecoder().decode(ScopedVideoStop.self, from: body)
+      precondition(request.id == "C" && request.stream == stream)
+    }
+    try publish(1)
+    try await wait("initial access") { viewer.access?.revision == 1 }
+    for (index, id) in ["A", "B"].enumerated() {
+      viewer.watch(window: id)
+      try await reply(start(id, revision: 1, stream: UInt64(index + 1)))
+    }
+    viewer.videoFEC = true
+    viewer.watch(window: "C")
+    let first = try await start("C", revision: 1, stream: 3)
+    viewer.videoFEC = false
+    try publish(2)
+    try reply(first, retry: 2)
+    let retry = try await start("C", revision: 2, stream: 4)
+    precondition(retry.fec == true && viewer.watchedCount == 3)
+    try reply(retry)
+    try reply(first, retry: 2)
+    try reply(retry, retry: 2)  // A status replay cannot retire a ready stream.
+    viewer.stopWatching(window: "C")
+    try await stop(4)
+
+    viewer.watch(window: "C")
+    let second = try await start("C", revision: 2, stream: 5)
+    try publish(3)
+    try reply(second, retry: 3)
+    let last = try await start("C", revision: 3, stream: 6)
+    try publish(4)
+    try reply(last, retry: 4)
+    let c = WindowTarget(peerPin: target.id, windowID: "C")
+    try await wait("terminal error stays attached to C while A/B are watching") {
+      viewer.watchedCount == 2
+        && viewer.windowVideoProblems == [c: "Fixture access revision changed"]
+    }
+
+    viewer.watch(window: "C")
+    let cancelled = try await start("C", revision: 4, stream: 7)
+    precondition(viewer.windowVideoProblems[c] == nil)
+    viewer.stopWatching(window: "C")
+    try await stop(7)
+    try publish(5)
+    try reply(cancelled, retry: 5)
+    try await wait("access after cancellation") { viewer.access?.revision == 5 }
+    viewer.watch(window: "C")
+    let revoked = try await start("C", revision: 5, stream: 8)
+    try publish(6, cGranted: false)
+    try reply(revoked, retry: 6)
+    try publish(7)
+    try await wait("a regrant does not reopen the cancelled target") {
+      viewer.access?.revision == 7 && viewer.watchedCount == 2
+    }
+    viewer.watch(window: "C")
+    try await reply(start("C", revision: 7, stream: 9))
+    precondition(viewer.watchedCount == 3)
+    print("PASS  the third stream retries once with a fresh grant, preserves its failure, and stays stopped after cancellation or revocation")
   }
 
   private static func checkHEVCPictureClassification() {
@@ -1070,7 +1197,7 @@ private enum AccessChecks {
       id: "A", revision: 1, sequence: 7, outcome: .paused, message: "源机上的目标窗口被遮挡")
     precondition(feedback.receive(blocked))
     refresh()
-    precondition(stats.isHidden && viewer.controlLabelForTesting.contains(blocked.message))
+    precondition(!stats.isHidden && viewer.controlLabelForTesting.contains(blocked.message))
     viewer.onPointerDown = {
       feedback.begin(after: 7)
       refresh()
@@ -1140,14 +1267,25 @@ private enum AccessChecks {
     precondition(WindowControlAction.drag.requiresSourceFocus && WindowControlAction.find.requiresSourceFocus)
     precondition(!WindowControlAction.scrollUp.requiresSourceFocus && !WindowControlAction.scrollDown.requiresSourceFocus)
     // Cover and sibling occupy identical coordinates outside the granted subtree.
-    func receiver(_ children: [String], at location: CGPoint = point) -> String? {
-      ScrollTarget.unique(
-        in: "target", at: location, bounds: { $0 == "sidebar" ? CGRect(x: 0, y: 0, width: 10, height: 300) : frame },
-        isArea: { $0 != "target" }, children: { $0 == "target" ? children : [] })
+    func receiver(
+      _ children: [String], at location: CGPoint = point, unreadable: Bool = true
+    ) -> ScrollTarget.Match<String> {
+      ScrollTarget.locate(
+        in: "target", at: location,
+        bounds: { $0 == "sidebar" ? CGRect(x: 0, y: 0, width: 10, height: 300) : frame },
+        isArea: { ["sidebar", "document", "overlay"].contains($0) },
+        children: { node in
+          if node == "target" { return children }
+          return node == "opaque" && unreadable ? nil : []
+        })
     }
-    precondition(receiver(["sidebar", "document"]) == "document")
-    precondition(receiver(["sidebar"]) == nil && receiver(["document", "overlay"]) == nil)
-    precondition(receiver(["document"], at: CGPoint(x: 400, y: 100)) == nil)
+    guard case .area("document") = receiver(["sidebar", "document"]),
+      case .absent = receiver(["sidebar"]),
+      case .ambiguous = receiver(["document", "overlay"]),
+      case .unreadable = receiver(["document", "opaque"]),
+      case .area("document") = receiver(["document", "opaque"], unreadable: false),
+      case .absent = receiver(["document"], at: CGPoint(x: 400, y: 100))
+    else { preconditionFailure("Only a complete, point-specific search may identify a scroll area") }
     // A covering window above the target still blocks drag and PID fallback.
     precondition(!top([row(7, 300, frame), row(target, pid, frame)]))
     precondition(!top([row(target, pid, CGRect(x: 500, y: 0, width: 400, height: 300))]))
@@ -1192,6 +1330,7 @@ private enum AccessChecks {
     func makePanel() -> (NSPanel, Button) {
       let panel = Panel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
                           backing: .buffered, defer: false)
+      panel.title = "Oriel test window"
       let button = Button(frame: CGRect(x: 80, y: 60, width: 80, height: 40))
       button.target = button
       button.action = #selector(Button.countHit)
@@ -1283,43 +1422,46 @@ private enum AccessChecks {
   }
 
   @MainActor private static func checkAXWindowMatch() {
-    let frame = CGRect(x: 416, y: 194, width: 1728, height: 1083)
-    func candidate(_ id: CGWindowID?, _ title: String, _ frame: CGRect?) -> AXWindowCandidate {
-      AXWindowCandidate(windowID: id, title: title, frame: frame)
+    func candidate(_ id: CGWindowID?, pid: pid_t = 100) -> AXWindowCandidate {
+      AXWindowCandidate(pid: pid, windowID: id)
     }
-    func match(
-      _ candidates: [AXWindowCandidate], title: String = "Audit", id: CGWindowID = 42,
-      frame: CGRect = frame
-    ) -> Int? {
-      AXWindowMatcher.bestMatch(
-        targetWindowID: id, targetTitle: title, targetFrame: frame, candidates: candidates)
+    func match(_ candidates: [AXWindowCandidate], _ id: CGWindowID = 42) -> Result<Int, Error> {
+      Result { try AXWindowMatcher.match(pid: 100, windowID: id, candidates: candidates) }
     }
-    // Window ID is the strongest identity even when title and frame disagree.
-    precondition(
-      match([
-        candidate(42, "Other", CGRect(x: 0, y: 0, width: 10, height: 10)),
-        candidate(7, "Audit", frame),
-      ]) == 0)
-    // Tolerant frame matching absorbs sub-point rounding and small window moves.
-    precondition(match([candidate(nil, "Audit", frame.insetBy(dx: 0.5, dy: 0.5))]) == 0)
-    // A candidate with a different known window ID is never bound by geometry.
-    precondition(match([candidate(7, "Audit", frame)]) == nil)
-    precondition(match([candidate(7, "Audit", frame), candidate(nil, "Audit", frame)]) == 1)
-    // Without an ID, a same-frame sibling with a different title is not bound.
-    precondition(match([candidate(nil, "Other", frame)]) == nil)
-    // Matching title and frame selects the right window among siblings.
-    precondition(match([candidate(nil, "Other", frame), candidate(nil, "Audit", frame)]) == 1)
-    // Ambiguous duplicates are rejected rather than guessed.
-    precondition(match([candidate(nil, "Audit", frame), candidate(nil, "Audit", frame)]) == nil)
-    // Title-only and first-window fallbacks are not allowed.
-    precondition(
-      match([candidate(nil, "Audit", CGRect(x: 0, y: 0, width: 1728, height: 1083))]) == nil)
-    precondition(match([candidate(nil, "Audit", nil), candidate(42, "Audit", nil)]) == 1)
-    precondition(match([candidate(nil, "Audit", nil)]) == nil)
-    precondition(match([]) == nil)
-    // Duplicate window IDs require a unique title and frame confirmation.
-    precondition(match([candidate(42, "Audit", frame), candidate(42, "Other", frame)]) == 0)
-    precondition(match([candidate(42, "Audit", frame), candidate(42, "Audit", frame)]) == nil)
+    // Window titles and sizes cannot break a tie in PID and system number.
+    let siblings = [candidate(7), candidate(42, pid: 200), candidate(42)]
+    guard case .success(0) = match(siblings, 7),
+      case .success(2) = match(siblings),
+      case .failure(SharingError.windowMismatch) = match([candidate(42, pid: 200)]),
+      case .failure(AXTargetError.missingNumber) = match([candidate(7), candidate(nil)]),
+      case .failure(AXTargetError.ambiguous) = match([candidate(nil), candidate(nil)]),
+      case .failure(AXTargetError.ambiguous) = match([candidate(42), candidate(42)]),
+      case .failure(AXTargetError.empty) = match([])
+    else { preconditionFailure("Window resolution must distinguish exact, foreign and ambiguous candidates") }
+    var reads: [Bool] = []
+    let recovered = Result {
+      try AXWindowMatcher.resolve(pid: 100, windowID: 42) { fresh in
+        reads.append(fresh)
+        if !fresh { throw AXTargetError.invalidElement }
+        return [("foreign", candidate(42, pid: 200)), ("new witness", candidate(42))]
+      }
+    }
+    guard case .success("new witness") = recovered, reads == [false, true] else {
+      preconditionFailure("An invalid element gets one fresh lookup for the same PID and window")
+    }
+    for error in [AXTargetError.unreadable, .empty, .invalidElement] {
+      reads.removeAll()
+      let failure: Result<String, Error> = Result {
+        try AXWindowMatcher.resolve(pid: 100, windowID: 42) { fresh in
+          reads.append(fresh)
+          throw error
+        }
+      }
+      guard case .failure(let delivered) = failure,
+        delivered.localizedDescription == error.localizedDescription,
+        reads == (error == .invalidElement ? [false, true] : [false])
+      else { preconditionFailure("An unreadable, empty or persistently stale list must fail distinctly") }
+    }
     precondition(
       SharingError.windowMismatch.localizedDescription
         != SharingError.invalidMessage.localizedDescription)
@@ -1456,6 +1598,10 @@ private enum AccessChecks {
     let status = ScopedVideoStatus(id: start.id, stream: start.stream, ok: true, message: "")
     let statusCopy = try decode.decode(ScopedVideoStatus.self, from: codec.encode(status))
     precondition(statusCopy == status)
+    let stale = ScopedVideoStatus(
+      id: start.id, stream: start.stream, ok: false, message: "Fixture", retryRevision: 10)
+    let staleCopy = try decode.decode(ScopedVideoStatus.self, from: codec.encode(stale))
+    precondition(staleCopy == stale && staleCopy.retryRevision == 10)
     let stop = ScopedVideoStop(id: start.id, stream: start.stream)
     let stopCopy = try decode.decode(ScopedVideoStop.self, from: codec.encode(stop))
     precondition(stopCopy == stop)
@@ -1479,8 +1625,8 @@ private enum AccessChecks {
     let legacy = try decode.decode(
       ScopedVideoStatus.self,
       from: Data(#"{"id":"Fixture B","stream":2,"ok":true,"message":""}"#.utf8))
-    precondition(legacy.geometry == nil)
-    print("PASS  start, status and stop preserve scoped identity and optional FEC")
+    precondition(legacy.geometry == nil && legacy.retryRevision == nil)
+    print("PASS  start, status and stop preserve scoped identity, optional FEC and retry revision")
   }
 
   private static func checkWindowControlSchema() throws {
@@ -1852,13 +1998,13 @@ private enum AccessChecks {
     }
     var sequence: UInt64 = 0
     func event(
-      _ action: WindowControlAction, focused: Bool = true,
+      _ action: WindowControlAction, id: String = "A", focused: Bool = true,
       x: Double? = nil, y: Double? = nil, width: Double? = nil, height: Double? = nil,
       clickCount: Int? = nil, revision: UInt64? = nil
     ) -> WindowControlEvent {
       sequence += 1
       return WindowControlEvent(
-        id: "A", revision: revision ?? access.revision, sequence: sequence, action: action,
+        id: id, revision: revision ?? access.revision, sequence: sequence, action: action,
         focused: focused, x: x, y: y, width: width, height: height, clickCount: clickCount)
     }
     await session.pollControlForTesting()
@@ -1957,6 +2103,18 @@ private enum AccessChecks {
     await pollTask.value
     precondition(click.outcome == .applied && session.controlStatus == click)
     let delivered = windows.events.count
+    session.activateControlForTesting(.init(id: "B", revision: bumped.revision, stream: 2))
+    let bWithoutGrant = try await send(event(.focus, id: "B", revision: bumped.revision))
+    precondition(bWithoutGrant.outcome == .denied)
+    try session.receive(.controlRequest, request: .init(id: "B", revision: bumped.revision))
+    let (bRequest, _) = try await viewer.receive()
+    precondition(bRequest == MessageKind.access.rawValue)
+    session.allowControl("B", allow: true)
+    let (bGrant, _) = try await viewer.receive()
+    precondition(bGrant == MessageKind.access.rawValue)
+    let bRevision = session.access!.revision
+    let bFocus = try await send(event(.focus, id: "B", revision: bRevision))
+    precondition(bFocus.outcome == .applied && bFocus.id == "B")
     // Revoking control rejects events created under the previous grant.
     session.allowControl("A", allow: false)
     let (revokeRaw, _) = try await viewer.receive()
@@ -1964,7 +2122,12 @@ private enum AccessChecks {
     let revokedClick = try await send(event(.click, x: 0.5, y: 0.5))
     precondition(revokedClick.outcome == .denied)
     precondition(windows.events.count == delivered && statuses.isEmpty)
-    print("PASS  control loopback reports availability changes, keeps failures and rejects stale polls, replays and revoked input")
+    for action in [WindowControlAction.scrollUp, .scrollDown] {
+      let response = try await send(event(action, id: "B", x: 0.25, y: 0.5, revision: bRevision))
+      precondition(response.outcome == .applied && response.id == "B")
+    }
+    precondition(windows.events.dropFirst(delivered).map(\.id) == ["B", "B"])
+    print("PASS  control loopback keeps diagnostics, rejects stale and revoked input, and scopes same-name grants separately")
   }
 
   // A granted window whose source cannot match its AX element must keep

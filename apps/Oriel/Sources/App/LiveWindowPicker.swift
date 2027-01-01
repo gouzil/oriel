@@ -29,7 +29,7 @@ struct LiveWindowPicker: View {
       WindowPickerView(
         catalog: catalog, history: history, selection: selected?.id,
         isDevelopmentPreview: false, tab: $tab, onSelect: select,
-        emptyAction: action)
+        emptyAction: action, windowProblems: model.windowVideoProblems)
         .onChange(of: model.phase) { previous, phase in
           if phase == .viewing && previous != .reconnecting { tab = .apps }
         }
@@ -115,13 +115,14 @@ struct LiveWindowPicker: View {
   }
 
   private func select(_ target: WindowTarget) {
+    let selectedAt = VideoStatistics.now()
     guard let window = history.select(target, in: model.pickerCatalog) else {
       selection = nil
       return
     }
     selection = window.id
     if model.features.contains(.scopedWindowVideo) {
-      model.watch(window: window.id.windowID)
+      model.watch(window: window.id.windowID, selectedAt: selectedAt)
     } else if model.features.contains(.jpegPreview) {
       model.request(.previewRequest, window: window.id.windowID)
     }

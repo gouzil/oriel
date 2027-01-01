@@ -28,6 +28,7 @@ struct WindowPickerView: View {
   @Binding var tab: PickerTab
   let onSelect: (WindowTarget) -> Void
   var emptyAction: PickerDevicesAction? = nil
+  var windowProblems: [WindowTarget: String] = [:]
   @PickerState private var query = ""
 
   private var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -167,7 +168,7 @@ struct WindowPickerView: View {
   private func row(_ window: PickerWindow) -> some View {
     PickerRow(
       window: window, sourceLabel: catalog.label(for: window.origin),
-      selected: selection == window.id
+      selected: selection == window.id, problem: windowProblems[window.id]
     ) {
       onSelect(window.id)
     }
@@ -196,6 +197,7 @@ private struct PickerRow: View {
   let window: PickerWindow
   let sourceLabel: String
   let selected: Bool
+  let problem: String?
   let action: () -> Void
   @PickerState private var hovering = false
 
@@ -207,6 +209,9 @@ private struct PickerRow: View {
           Text(window.entry.windowTitle).fontWeight(.semibold).lineLimit(1)
           Text("\(window.entry.application) · \(sourceLabel)").font(.caption)
             .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+          if let problem {
+            Text(problem).font(.caption).foregroundStyle(.red).lineLimit(2)
+          }
         }
         Spacer(minLength: 4)
         if selected {
@@ -224,7 +229,8 @@ private struct PickerRow: View {
     }
     .buttonStyle(.plain).onHover { hovering = $0 }
     .accessibilityLabel("\(window.entry.windowTitle)，\(window.entry.application)，\(sourceLabel)")
+    .accessibilityHint(problem ?? "")
     .accessibilityAddTraits(selected ? .isSelected : [])
-    .help("\(window.entry.application) · \(window.entry.windowTitle)（\(sourceLabel)）")
+    .help(problem ?? "\(window.entry.application) · \(window.entry.windowTitle)（\(sourceLabel)）")
   }
 }

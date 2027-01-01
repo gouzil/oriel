@@ -20,6 +20,8 @@ private enum ViewerScopeChecks {
     precondition(!state.allowsPresentation(connection: connection, stream: first))
     precondition(state.acceptStarted(connection: connection, stream: first, ok: true))
     precondition(state.allowsPresentation(connection: connection, stream: first))
+    precondition(!state.acceptStarted(connection: connection, stream: first, ok: false))
+    precondition(state.allowsPresentation(connection: connection, stream: first))
 
     // A callback may already be enqueued in the native presenter. Re-evaluate
     // at display time; checking only once at datagram receipt is insufficient.
