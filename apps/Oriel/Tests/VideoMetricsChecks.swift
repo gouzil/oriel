@@ -10,15 +10,16 @@ private enum VideoMetricsChecks {
     let first = VideoMetrics.receiver(enqueuedFPS: nil, firstEnqueueMillis: 125)
     precondition(view.snapshot(at: 1_125_000_000) == first)
     precondition(!view.recordEnqueue(at: 1_375_000_000))
-    let rolling = VideoMetrics.receiver(enqueuedFPS: 4, firstEnqueueMillis: 125)
+    let rolling = VideoMetrics.receiver(enqueuedFPS: 2, firstEnqueueMillis: 125)
     precondition(view.snapshot(at: 1_625_000_000) == rolling)
     let idle = VideoMetrics.receiver(enqueuedFPS: 0, firstEnqueueMillis: 125)
     precondition(view.snapshot(at: 2_125_000_000) == idle)
-    var newWatch = ViewerVideoMeasurements(selectedAt: 3_000_000_000)
+    var newWatch = ViewerVideoMeasurements(selectedAt: 3_000_000_000, afterReconnect: true)
     precondition(newWatch.snapshot(at: 3_100_000_000) == nil)
     precondition(newWatch.recordEnqueue(at: 3_200_000_000))
     precondition(newWatch.snapshot(at: 3_200_000_000)
-                   == .receiver(enqueuedFPS: nil, firstEnqueueMillis: 200))
+                   == .receiver(enqueuedFPS: nil, firstEnqueueMillis: 200, afterReconnect: true))
+    precondition(newWatch.snapshot(at: 3_200_000_000)?.summary == "重连请求至首帧入队 200 ms")
 
     for item in [first, rolling, idle] {
       precondition(item.summary.contains("点选至首帧入队 125 ms"))
@@ -27,7 +28,7 @@ private enum VideoMetricsChecks {
       precondition(!item.summary.contains("丢帧"))
       precondition(!item.summary.contains("显示"))
     }
-    precondition(rolling.summary.contains("入队 4 fps"))
+    precondition(rolling.summary.contains("入队 2 fps"))
     precondition(!first.summary.contains("fps"))
 
     let encoded = VideoMetrics.source(

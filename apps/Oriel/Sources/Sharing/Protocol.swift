@@ -177,6 +177,8 @@ struct ScopedVideoStatus: Codable, Equatable {
   let message: String
   // Older sources omit this; viewers then fall back to frame pixels / display scale.
   var geometry: SourceVideoGeometry? = nil
+  // Present only when a newer access snapshot still grants the requested window.
+  var retryRevision: UInt64? = nil
 }
 
 struct ScopedVideoStop: Codable, Equatable {

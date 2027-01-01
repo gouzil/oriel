@@ -36,9 +36,13 @@ struct ScopedVideoState {
 
   /// Control requests are ordered. A stream number is used at most once per
   /// connection; a new connection has an independent numbering space.
+  func canBegin(window: String, stream: UInt64) -> Bool {
+    connection != nil && grants.contains(window) && stream > lastStream
+  }
+
   @discardableResult
   mutating func begin(window: String, stream: UInt64) -> Bool {
-    guard connection != nil, grants.contains(window), stream > lastStream else { return false }
+    guard canBegin(window: window, stream: stream) else { return false }
     lastStream = stream
     if !concurrent { watches.removeAll() }
     watches[stream] = Watch(window: window, stream: stream)
@@ -59,6 +63,7 @@ struct ScopedVideoState {
 
   @discardableResult
   mutating func acceptStarted(connection: UUID, stream: UInt64, ok: Bool) -> Bool {
+    guard watches[stream]?.ready == false else { return false }
     if ok { return markReady(connection: connection, stream: stream) }
     return acceptStop(connection: connection, stream: stream)
   }

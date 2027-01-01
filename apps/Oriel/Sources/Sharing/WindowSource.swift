@@ -4,51 +4,52 @@ import Darwin
 import ScreenCaptureKit
 
 struct AXWindowCandidate: Equatable {
+  let pid: pid_t
   let windowID: CGWindowID?
-  let title: String
-  let frame: CGRect?
 }
 
 enum AXWindowMatcher {
-  private static let tolerance: CGFloat = 2.0
+  static func resolve<Window>(
+    pid: pid_t, windowID: CGWindowID,
+    read: (_ fresh: Bool) throws -> [(Window, AXWindowCandidate)]
+  ) throws -> Window {
+    func bind(fresh: Bool) throws -> Window {
+      let windows = try read(fresh)
+      let index = try match(pid: pid, windowID: windowID, candidates: windows.map(\.1))
+      return windows[index].0
+    }
+    do { return try bind(fresh: false) }
+    catch AXTargetError.invalidElement { return try bind(fresh: true) }
+  }
 
-  /// Selects one AX window without PID-only, title-only or first-window fallbacks.
-  static func bestMatch(
-    targetWindowID: CGWindowID, targetTitle: String, targetFrame: CGRect,
+  /// Only the window server number can establish the witness within a PID.
+  static func match(
+    pid: pid_t, windowID: CGWindowID,
     candidates: [AXWindowCandidate]
-  ) -> Int? {
-    let idMatches = candidates.indices.filter { candidates[$0].windowID == targetWindowID }
-    if !idMatches.isEmpty {
-      if idMatches.count == 1 { return idMatches[0] }
-      // Duplicate window IDs are only disambiguated by a unique exact title and frame.
-      let refined = idMatches.filter {
-        titleMatches(candidates[$0].title, targetTitle)
-          && frameMatches(candidates[$0].frame, targetFrame)
-      }
-      return refined.count == 1 ? refined[0] : nil
-    }
-    // A candidate with a different known window ID is a different window; only
-    // candidates whose ID could not be read may fall back to geometry, and then
-    // the title must agree too so a sibling window cannot be bound by position.
-    let frameMatched = candidates.indices.filter {
-      candidates[$0].windowID == nil
-        && titleMatches(candidates[$0].title, targetTitle)
-        && frameMatches(candidates[$0].frame, targetFrame)
-    }
-    return frameMatched.count == 1 ? frameMatched[0] : nil
+  ) throws -> Int {
+    guard !candidates.isEmpty else { throw AXTargetError.empty }
+    let scoped = candidates.indices.filter { candidates[$0].pid == pid }
+    let exact = scoped.filter { candidates[$0].windowID == windowID }
+    guard exact.count <= 1 else { throw AXTargetError.ambiguous }
+    if let index = exact.first { return index }
+    let unidentified = scoped.filter { candidates[$0].windowID == nil }.count
+    if unidentified > 1 { throw AXTargetError.ambiguous }
+    if unidentified == 1 { throw AXTargetError.missingNumber }
+    throw SharingError.windowMismatch
   }
+}
 
-  private static func titleMatches(_ lhs: String, _ rhs: String) -> Bool {
-    lhs.trimmingCharacters(in: .whitespacesAndNewlines)
-      == rhs.trimmingCharacters(in: .whitespacesAndNewlines)
-  }
+enum AXTargetError: LocalizedError {
+  case unreadable, empty, ambiguous, missingNumber, invalidElement
 
-  private static func frameMatches(_ candidate: CGRect?, _ target: CGRect) -> Bool {
-    guard let candidate else { return false }
-    return abs(candidate.minX - target.minX) <= tolerance
-      && abs(candidate.minY - target.minY) <= tolerance
-      && abs(candidate.width - target.width) <= tolerance
-      && abs(candidate.height - target.height) <= tolerance
+  var errorDescription: String? {
+    switch self {
+    case .unreadable: "无法读取源应用的辅助功能窗口列表"
+    case .empty: "源应用未提供辅助功能窗口"
+    case .ambiguous: "源应用有多个辅助功能窗口，无法确认控制目标"
+    case .missingNumber: "辅助功能元素缺少可核对的窗口编号"
+    case .invalidElement: "源窗口的辅助功能元素已失效，请重试"
+    }
   }
 }
 
@@ -64,25 +65,34 @@ extension WindowControlAction {
 /// Search only the granted window when application hit testing returns a sibling.
 /// Reject overlapping candidates and incomplete searches.
 enum ScrollTarget {
-  static func unique<Node>(
+  enum Match<Node> {
+    case area(Node), absent, ambiguous, unreadable
+  }
+
+  static let nodeLimit = 256
+
+  static func locate<Node>(
     in window: Node, at point: CGPoint, bounds: (Node) -> CGRect?,
-    isArea: (Node) -> Bool, children: (Node) -> [Node]?
-  ) -> Node? {
+    isArea: (Node) -> Bool?, children: (Node) -> [Node]?
+  ) -> Match<Node> {
     var pending = [window]
     var match: Node?
-    for _ in 0..<256 {
-      guard let node = pending.popLast() else { return match }
-      if let frame = bounds(node), !frame.contains(point) { continue }
-      if isArea(node) {
-        guard match == nil, bounds(node)?.contains(point) == true else { return nil }
+    for _ in 0..<nodeLimit {
+      guard let node = pending.popLast() else { return match.map(Match.area) ?? .absent }
+      let frame = bounds(node)
+      if let frame, !frame.contains(point) { continue }
+      guard let area = isArea(node) else { return .unreadable }
+      if area {
+        guard frame != nil else { return .unreadable }
+        guard match == nil else { return .ambiguous }
         match = node
       }
-      if let items = children(node) {
-        guard items.count <= 256 - pending.count else { return nil }
-        pending.append(contentsOf: items)
+      guard let items = children(node), items.count <= nodeLimit - pending.count else {
+        return .unreadable
       }
+      pending.append(contentsOf: items)
     }
-    return nil
+    return pending.isEmpty ? (match.map(Match.area) ?? .absent) : .unreadable
   }
 }
 
@@ -235,7 +245,7 @@ extension WindowSource {
 }
 
 private struct ControlTarget {
-  let window: SCWindow
+  let windowID: CGWindowID
   let application: NSRunningApplication
   let pid: pid_t
   let launched: Date
@@ -283,16 +293,38 @@ final class MacWindows: WindowSource {
           bundleID: owner.bundleIdentifier), window)
     }.sorted { ($0.0.title, $0.0.id) < ($1.0.title, $1.0.id) }
     known = Dictionary(rows.map { ($0.0.id, $0.1) }, uniquingKeysWith: { first, _ in first })
+    controls = controls.filter { known[$0.key] != nil }
     return rows
   }
 
   func windows() async throws -> [WindowEntry] { try await inventory().map(\.0) }
 
   func capture(_ id: String) async throws -> SCWindow {
-    guard let window = try await inventory().first(where: { $0.0.id == id })?.1 else {
+    // A granted window already has an SCWindow from enumeration. Reuse it
+    // only while the live owner, visibility and full frame still match.
+    if let window = known[id], isLiveCapture(window, id: id) { return window }
+    guard let window = try await inventory().first(where: { $0.0.id == id })?.1,
+      isLiveCapture(window, id: id) else {
       throw SharingError.unavailable
     }
     return window
+  }
+
+  private func isLiveCapture(_ window: SCWindow, id: String) -> Bool {
+    guard permissions.recording, let identity = parseWindowIdentity(id),
+      let owner = window.owningApplication, owner.processID == identity.pid,
+      window.windowID == identity.windowID,
+      let app = NSRunningApplication(processIdentifier: identity.pid), !app.isTerminated,
+      app.launchDate?.timeIntervalSince1970.bitPattern == identity.launched,
+      app.activationPolicy == .regular,
+      WindowPrivacy.allows(
+        application: owner.applicationName, bundleID: owner.bundleIdentifier, hidden: app.isHidden),
+      let row = windowRow(identity.windowID),
+      row[kCGWindowOwnerPID as String] as? pid_t == identity.pid,
+      row[kCGWindowLayer as String] as? Int == 0,
+      row[kCGWindowIsOnscreen as String] as? Bool == true
+    else { return false }
+    return frame(in: row) == window.frame
   }
 
   func preview(_ id: String) async throws -> Data {
@@ -317,13 +349,13 @@ final class MacWindows: WindowSource {
   }
 
   func prepareControl(_ id: String) async throws {
-    _ = try await resolveTarget(id)
+    _ = try currentTarget(id)
   }
 
   func controlAvailability(_ id: String) async -> WindowControlAvailability {
     guard permissions.accessibility else { return .unavailable("缺少辅助功能权限") }
     do {
-      return validate(try await resolveTarget(id))
+      return validate(try currentTarget(id))
     } catch {
       return .unavailable(error.localizedDescription)
     }
@@ -333,9 +365,10 @@ final class MacWindows: WindowSource {
     guard let identity = parseWindowIdentity(id) else {
       return .unavailable("无法确认原窗口")
     }
-    if let app = NSRunningApplication(processIdentifier: identity.pid), app.isHidden {
-      return .paused("源窗口已隐藏")
-    }
+    guard let app = NSRunningApplication(processIdentifier: identity.pid), !app.isTerminated,
+      app.launchDate?.timeIntervalSince1970.bitPattern == identity.launched
+    else { return .paused("源应用已退出或实例已更换") }
+    if app.isHidden { return .paused("源窗口已隐藏") }
     if AXIsProcessTrusted(),
       let target = controls[id],
       (attribute(target.witness, kAXMinimizedAttribute) as? Bool) == true {
@@ -390,56 +423,75 @@ final class MacWindows: WindowSource {
     }
   }
 
-  private func resolveTarget(_ id: String) async throws -> ControlTarget {
-    if controls[id] == nil && known[id] == nil { _ = try await inventory() }
-    return try currentTarget(id)
-  }
-
   private func currentTarget(_ id: String) throws -> ControlTarget {
     guard permissions.accessibility else { throw SharingError.unavailable }
-    if let cached = controls[id] { return cached }
-    guard let window = known[id], let owner = window.owningApplication,
-      let app = NSRunningApplication(processIdentifier: owner.processID),
-      let launched = app.launchDate else { throw SharingError.unavailable }
-    let axApplication = AXUIElementCreateApplication(owner.processID)
-    // Bound each synchronous AX query so a busy application cannot stall control checks.
-    _ = AXUIElementSetMessagingTimeout(axApplication, 1.5)
-    let windows = attribute(axApplication, kAXWindowsAttribute) as? [AXUIElement] ?? []
-    guard !windows.isEmpty else { throw SharingError.windowMismatch }
-    let title = window.title ?? ""
-    let frame = liveFrame(window.windowID) ?? window.frame
-    let candidates = windows.map { element in
-      AXWindowCandidate(
-        windowID: axWindowID(element),
-        title: attribute(element, kAXTitleAttribute) as? String ?? "",
-        frame: bounds(element))
+    guard let identity = parseWindowIdentity(id),
+      let app = NSRunningApplication(processIdentifier: identity.pid), !app.isTerminated,
+      let launched = app.launchDate, launched.timeIntervalSince1970.bitPattern == identity.launched,
+      let row = windowRow(identity.windowID),
+      row[kCGWindowOwnerPID as String] as? pid_t == identity.pid
+    else {
+      controls.removeValue(forKey: id)
+      throw SharingError.unavailable
     }
-    guard
-      let index = AXWindowMatcher.bestMatch(
-        targetWindowID: window.windowID, targetTitle: title, targetFrame: frame,
-        candidates: candidates)
-    else { throw SharingError.windowMismatch }
+
+    let previous = controls.removeValue(forKey: id)
+    var application = previous?.axApplication ?? axApplication(pid: identity.pid)
+    let witness = try AXWindowMatcher.resolve(pid: identity.pid, windowID: identity.windowID) { fresh in
+      if fresh { application = axApplication(pid: identity.pid) }
+      let windows = try axWindows(application)
+      var invalidElement = previous.map { cached in
+        !windows.contains { CFEqual($0, cached.witness) }
+      } ?? false
+      var candidates: [(AXUIElement, AXWindowCandidate)] = []
+      for element in windows where !candidates.contains(where: { CFEqual($0.0, element) }) {
+        var pid: pid_t = 0
+        let status = AXUIElementGetPid(element, &pid)
+        if status == .invalidUIElement { invalidElement = true }
+        guard status == .success else { continue }
+        do {
+          let number = pid == identity.pid ? try axWindowID(element) : nil
+          candidates.append((element, AXWindowCandidate(pid: pid, windowID: number)))
+        } catch AXTargetError.invalidElement {
+          invalidElement = true
+        }
+      }
+      if invalidElement && !candidates.contains(where: { $0.1.windowID == identity.windowID }) {
+        throw AXTargetError.invalidElement
+      }
+      guard !candidates.isEmpty else { throw AXTargetError.unreadable }
+      return candidates
+    }
     let target = ControlTarget(
-      window: window, application: app, pid: owner.processID, launched: launched,
-      axApplication: axApplication, witness: windows[index])
+      windowID: identity.windowID, application: app, pid: identity.pid, launched: launched,
+      axApplication: application, witness: witness)
     controls[id] = target
     return target
+  }
+
+  private func axApplication(pid: pid_t) -> AXUIElement {
+    let application = AXUIElementCreateApplication(pid)
+    _ = AXUIElementSetMessagingTimeout(application, 1.5)
+    return application
+  }
+
+  private func axWindows(_ application: AXUIElement) throws -> [AXUIElement] {
+    var value: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value)
+    if status == .invalidUIElement { throw AXTargetError.invalidElement }
+    guard status == .success, let windows = value as? [AXUIElement] else {
+      throw AXTargetError.unreadable
+    }
+    guard !windows.isEmpty else { throw AXTargetError.empty }
+    return windows
   }
 
   private func validate(_ target: ControlTarget) -> WindowControlAvailability {
     if target.application.isTerminated || (kill(target.pid, 0) == -1 && errno == ESRCH) {
       return .paused("源应用已退出")
     }
-    guard target.application.launchDate == target.launched else {
+    guard NSRunningApplication(processIdentifier: target.pid)?.launchDate == target.launched else {
       return .paused("源应用实例已更换")
-    }
-    let windows = attribute(target.axApplication, kAXWindowsAttribute) as? [AXUIElement] ?? []
-    guard windows.contains(where: { CFEqual($0, target.witness) }) else {
-      return .paused("源窗口已关闭")
-    }
-    // Re-verify the cached AX element still identifies the captured window.
-    if let currentID = axWindowID(target.witness), currentID != target.window.windowID {
-      return .paused("原窗口身份已变化")
     }
     let hidden =
       target.application.isHidden
@@ -448,7 +500,7 @@ final class MacWindows: WindowSource {
     if (attribute(target.witness, kAXMinimizedAttribute) as? Bool) == true {
       return .paused("源窗口已最小化")
     }
-    guard let row = windowRow(target.window.windowID) else {
+    guard let row = windowRow(target.windowID) else {
       return .paused("无法确认仍是原窗口")
     }
     guard row[kCGWindowOwnerPID as String] as? pid_t == target.pid else {
@@ -468,11 +520,19 @@ final class MacWindows: WindowSource {
     return true
   }
 
-  private func owns(_ element: AXUIElement, target: ControlTarget) -> Bool {
+  private func owns(
+    _ element: AXUIElement, target: ControlTarget, allowMissingWindowAttribute: Bool = false
+  ) -> Bool {
     var pid: pid_t = 0
-    guard AXUIElementGetPid(element, &pid) == .success, pid == target.pid,
-      let owner = axElement(element, kAXWindowAttribute), CFEqual(owner, target.witness)
-    else { return false }
+    guard AXUIElementGetPid(element, &pid) == .success, pid == target.pid else { return false }
+    var owner: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &owner)
+    if status == .success {
+      guard let owner, CFEqual(owner, target.witness) else { return false }
+    } else {
+      guard allowMissingWindowAttribute, status == .noValue || status == .attributeUnsupported
+      else { return false }
+    }
     return belongs(element, to: target.witness)
   }
 
@@ -483,10 +543,10 @@ final class MacWindows: WindowSource {
     guard let point = point(event.x, event.y, in: frame) else {
       return result(event, .failed, "点击坐标无效")
     }
-    let window = target.window.windowID
+    let window = target.windowID
     if let element = element(at: point, in: target), owns(element, target: target),
       AXPressPolicy.isPressable(role(element)),
-      actionNames(element).contains(kAXPressAction),
+      actionNames(element)?.contains(kAXPressAction) == true,
       bounds(element)?.contains(point) == true, event.clickCount ?? 1 == 1 {
       guard owns(element, target: target), bounds(element)?.contains(point) == true,
         validGesture(event, target, frame: frame) else {
@@ -522,7 +582,7 @@ final class MacWindows: WindowSource {
       return result(event, .paused, "源机上的目标窗口被遮挡")
     }
     guard CGPreflightPostEventAccess(),
-      postDrag(from: start, to: end, window: target.window.windowID, frame: frame, pid: target.pid,
+      postDrag(from: start, to: end, window: target.windowID, frame: frame, pid: target.pid,
                verify: { validGesture(event, target, frame: frame) }) else {
       return result(event, .failed, "无法生成拖动事件")
     }
@@ -540,13 +600,16 @@ final class MacWindows: WindowSource {
     if let delivery = scroll(event, target, at: point, verify: verify) {
       return delivery
     }
-    // A PID alone cannot distinguish a covering sibling from the granted window.
+    // A fully read tree found no AX area. Only a focused, topmost target may
+    // receive a window-numbered wheel event.
     guard focused(target), topWindow(at: point, matches: target) else {
-      return result(event, .paused, "后台窗口无法确认可滚动区域或不支持定向滚动")
+      return result(event, .paused, "后台窗口的滚动位置没有可定向操作的滚动区域")
     }
-    guard CGPreflightPostEventAccess(),
-      postScroll(
-        event.action, at: point, window: target.window.windowID, frame: frame, pid: target.pid,
+    guard CGPreflightPostEventAccess() else {
+      return result(event, .unavailable, "源机缺少事件投递权限")
+    }
+    guard postScroll(
+        event.action, at: point, window: target.windowID, frame: frame, pid: target.pid,
         verify: { verify() && focused(target) && topWindow(at: point, matches: target) })
     else {
       return result(event, .failed, "无法确认滚动目标或生成事件")
@@ -600,14 +663,16 @@ final class MacWindows: WindowSource {
   }
 
   private func gestureFrame(_ event: WindowControlEvent, _ target: ControlTarget) -> CGRect? {
-    let id = target.window.windowID
-    guard axWindowID(target.witness) == id else { return nil }
+    let id = target.windowID
+    guard (try? axWindowID(target.witness)) == id else { return nil }
     return CaptureGeometry.verifiedFrame(
       ax: bounds(target.witness), live: liveFrame(id), picture: event.pictureSize)
   }
 
   private func validGesture(_ event: WindowControlEvent, _ target: ControlTarget, frame: CGRect) -> Bool {
     guard permissions.accessibility, case .available = validate(target),
+      let windows = try? axWindows(target.axApplication),
+      windows.contains(where: { CFEqual($0, target.witness) }),
       !event.action.requiresSourceFocus || focused(target) else { return false }
     return gestureFrame(event, target) == frame
   }
@@ -624,25 +689,29 @@ final class MacWindows: WindowSource {
   }
 
   private func liveFrame(_ id: CGWindowID) -> CGRect? {
-    guard let row = windowRow(id),
-      let dictionary = row[kCGWindowBounds as String] as? NSDictionary,
-      let frame = CGRect(dictionaryRepresentation: dictionary) else { return nil }
-    return frame
+    windowRow(id).flatMap(frame(in:))
   }
 
-  private func axWindowID(_ element: AXUIElement) -> CGWindowID? {
+  private func frame(in row: [String: Any]) -> CGRect? {
+    guard let dictionary = row[kCGWindowBounds as String] as? NSDictionary else { return nil }
+    return CGRect(dictionaryRepresentation: dictionary)
+  }
+
+  private func axWindowID(_ element: AXUIElement) throws -> CGWindowID? {
     guard let function = axWindowIDFunction else { return nil }
     var windowID: CGWindowID = 0
-    guard function(element, &windowID) == .success else { return nil }
-    return windowID
+    let status = function(element, &windowID)
+    if status == .invalidUIElement { throw AXTargetError.invalidElement }
+    return status == .success && windowID != 0 ? windowID : nil
   }
 
-  private func parseWindowIdentity(_ id: String) -> (pid: pid_t, windowID: CGWindowID)? {
+  private func parseWindowIdentity(_ id: String) -> (pid: pid_t, launched: UInt64, windowID: CGWindowID)? {
     let parts = id.split(separator: "/")
-    guard parts.count == 4, let pid = Int32(parts[1]), let windowID = UInt32(parts[3]) else {
-      return nil
-    }
-    return (pid, CGWindowID(windowID))
+    guard parts.count == 4, let bootSession, parts[0] == bootSession,
+      let pid = Int32(parts[1]), let launched = UInt64(parts[2]),
+      let windowID = UInt32(parts[3])
+    else { return nil }
+    return (pid, launched, windowID)
   }
 
   private func topWindow(at point: CGPoint, matches target: ControlTarget) -> Bool {
@@ -651,7 +720,7 @@ final class MacWindows: WindowSource {
       return false
     }
     return WindowOcclusion.isTop(
-      at: point, window: target.window.windowID, pid: target.pid, ownPID: getpid(), rows: rows)
+      at: point, window: target.windowID, pid: target.pid, ownPID: getpid(), rows: rows)
   }
 
   private func element(at point: CGPoint, in target: ControlTarget) -> AXUIElement? {
@@ -671,46 +740,105 @@ final class MacWindows: WindowSource {
     return false
   }
 
-  private func actionNames(_ element: AXUIElement) -> [String] {
+  private func actionNames(_ element: AXUIElement) -> [String]? {
     var names: CFArray?
-    guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
-    return (names as? [String]) ?? []
+    let status = AXUIElementCopyActionNames(element, &names)
+    if status == .actionUnsupported { return [] }
+    return status == .success ? names as? [String] : nil
+  }
+
+  private func scrollChildren(_ element: AXUIElement) -> [AXUIElement]? {
+    let attribute = kAXChildrenAttribute as CFString
+    var value: CFTypeRef?
+    switch AXUIElementCopyAttributeValue(element, attribute, &value) {
+    case .success: return value as? [AXUIElement]
+    case .attributeUnsupported, .noValue: return []
+    case .cannotComplete:
+      // Some providers can return indexed children after a bulk read fails.
+      var count = 0
+      guard AXUIElementGetAttributeValueCount(element, attribute, &count) == .success,
+        (0...ScrollTarget.nodeLimit).contains(count) else { return nil }
+      if count == 0 { return [] }
+      var children: CFArray?
+      guard AXUIElementCopyAttributeValues(element, attribute, 0, count + 1, &children) == .success,
+        let items = children as? [AXUIElement], items.count == count else { return nil }
+      return items
+    default: return nil
+    }
   }
 
   private func scroll(
     _ event: WindowControlEvent, _ target: ControlTarget, at point: CGPoint, verify: () -> Bool
   ) -> WindowControlResult? {
     let action = event.action
-    let area: AXUIElement?
-    if let hit = element(at: point, in: target), owns(hit, target: target),
-      let enclosing = scrollArea(containing: hit, in: target.witness) {
+    // Some scroll objects omit AXWindow. Their parent chain must still reach
+    // the exact granted AX window, and any reported AXWindow must agree.
+    func ownsScrollElement(_ element: AXUIElement) -> Bool {
+      owns(element, target: target, allowMissingWindowAttribute: true)
+    }
+    let area: AXUIElement
+    if let hit = element(at: point, in: target), ownsScrollElement(hit),
+      let enclosing = scrollArea(containing: hit, in: target.witness),
+      ownsScrollElement(enclosing), bounds(enclosing)?.contains(point) == true {
       area = enclosing
     } else {
-      area = ScrollTarget.unique(
+      switch ScrollTarget.locate(
         in: target.witness, at: point, bounds: bounds,
-        isArea: { role($0) == kAXScrollAreaRole },
-        children: { attribute($0, kAXChildrenAttribute) as? [AXUIElement] })
-    }
-    guard let area else { return nil }
-    // A timeout can mean the app already scrolled. Never retry an attempted action.
-    let uncertain = result(event, .failed, "无法确认滚动响应")
-    func validArea() -> Bool {
-      owns(area, target: target) && bounds(area)?.contains(point) == true && verify()
-    }
-    let name = action == .scrollUp ? "AXScrollUpByPage" : "AXScrollDownByPage"
-    if actionNames(area).contains(name) {
-      guard validArea(), AXUIElementPerformAction(area, name as CFString) == .success else {
-        return uncertain
+        isArea: { role($0).map { $0 == kAXScrollAreaRole } }, children: scrollChildren)
+      {
+      case .area(let match): area = match
+      case .absent: return nil
+      case .ambiguous: return result(event, .paused, "滚动位置有多个辅助功能滚动区域")
+      case .unreadable: return result(event, .paused, "无法完整读取目标窗口的滚动区域")
       }
+    }
+    func validArea() -> Bool {
+      role(area) == kAXScrollAreaRole && ownsScrollElement(area)
+        && bounds(area)?.contains(point) == true && verify()
+    }
+    let unverified = result(event, .paused, "无法确认滚动区域或滚动条归属")
+    let name = action == .scrollUp ? "AXScrollUpByPage" : "AXScrollDownByPage"
+    let actions = actionNames(area)
+    let status: AXError
+    if actions?.contains(name) == true {
+      guard validArea() else { return unverified }
+      status = AXUIElementPerformAction(area, name as CFString)
     } else {
-      guard let bar = axElement(area, kAXVerticalScrollBarAttribute),
-        role(bar) == kAXScrollBarRole, owns(bar, target: target), belongs(bar, to: area),
-        let current = attribute(bar, kAXValueAttribute) as? Double, (0...1).contains(current)
-      else { return nil }
+      var value: CFTypeRef?
+      let barStatus = AXUIElementCopyAttributeValue(
+        area, kAXVerticalScrollBarAttribute as CFString, &value)
+      if barStatus == .attributeUnsupported || barStatus == .noValue {
+        return actions == nil
+          ? result(event, .paused, "无法读取滚动区域的辅助功能动作")
+          : result(event, .unavailable, "此滚动区域不支持定向上下滚动")
+      }
+      guard barStatus == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+        return result(event, .paused, "无法读取目标滚动区域的垂直滚动条")
+      }
+      let bar = value as! AXUIElement
+      func validBar() -> Bool {
+        role(bar) == kAXScrollBarRole && ownsScrollElement(bar) && belongs(bar, to: area)
+      }
+      guard validBar() else { return unverified }
+      let valueName = kAXValueAttribute as CFString
+      var writable = DarwinBoolean(false)
+      guard AXUIElementIsAttributeSettable(bar, valueName, &writable) == .success,
+        let current = attribute(bar, kAXValueAttribute) as? Double, (0...1).contains(current) else {
+        return result(event, .paused, "无法读取垂直滚动条的位置或写入状态")
+      }
+      guard writable.boolValue else {
+        return result(event, .unavailable, "此垂直滚动条不支持定向滚动")
+      }
       let next = min(1, max(0, current + (action == .scrollUp ? -0.15 : 0.15)))
-      guard validArea(),
-        AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
-          == .success else { return uncertain }
+      guard validBar(), validArea() else { return unverified }
+      status = AXUIElementSetAttributeValue(bar, valueName, NSNumber(value: next))
+    }
+    // A timeout can mean the app already scrolled.
+    if status == .actionUnsupported || status == .attributeUnsupported || status == .notImplemented {
+      return result(event, .unavailable, "此滚动区域不支持定向上下滚动")
+    }
+    guard status == .success else {
+      return result(event, .failed, "无法确认滚动响应")
     }
     return result(event, .applied, action == .scrollUp ? "已向上滚动" : "已向下滚动")
   }
@@ -718,9 +846,8 @@ final class MacWindows: WindowSource {
   private func scrollArea(containing element: AXUIElement, in window: AXUIElement) -> AXUIElement? {
     var current: AXUIElement? = element
     for _ in 0..<64 {
-      guard let value = current else { return nil }
-      if CFEqual(value, window) { return nil }
-      if role(value) == kAXScrollAreaRole, belongs(value, to: window) { return value }
+      guard let value = current, !CFEqual(value, window), let role = role(value) else { return nil }
+      if role == kAXScrollAreaRole { return value }
       current = axElement(value, kAXParentAttribute)
     }
     return nil

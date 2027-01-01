@@ -184,7 +184,7 @@ struct DevicesView: View {
           }
         }
         if authorized, model.isWatching(window: item.id) {
-          Text("接收窗口聚焦后可尝试后台点击。拖动和滚动需源窗聚焦且操作点无遮挡。")
+          Text("接收窗口聚焦后可尝试后台点击及定向滚动。拖动需源窗聚焦且操作点无遮挡。")
             .font(.caption)
             .foregroundStyle(.secondary)
         }
